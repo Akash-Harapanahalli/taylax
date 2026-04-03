@@ -11,7 +11,6 @@ O(d*K) cost instead of O(K*m^2) for the full Horner scheme.
 import math
 from functools import lru_cache
 
-import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.tree_util import register_pytree_node_class
@@ -161,6 +160,83 @@ def _unmixed_canonical_index(flat_var, degree, leaf_shapes, leaf_order):
 
 
 # ---------------------------------------------------------------------------
+# Pure coefficient composition (no TensorPolynomial objects)
+# ---------------------------------------------------------------------------
+
+
+def unmixed_compose_coeffs(coeffs, func, d, K, leaf_shapes, leaf_order):
+    """Compose univariate function with unmixed polynomial coefficients.
+
+    Pure coefficient function — no TensorPolynomial objects created.
+    Decomposes into d independent 1D compositions via Horner's scheme.
+
+    Parameters
+    ----------
+    coeffs : Array, shape (*output_shape, m)
+        Input polynomial coefficients in canonical unmixed order.
+    func : callable
+        Scalar univariate function (must be registered in univariate.py).
+    d : int
+        Number of input variables.
+    K : int
+        Maximum polynomial order.
+    leaf_shapes : tuple of tuples
+        Shapes of input pytree leaves.
+    leaf_order : tuple of ints
+        Per-leaf order bounds.
+
+    Returns
+    -------
+    Array, shape (*output_shape, m)
+        Composed polynomial coefficients.
+    """
+    m = coeffs.shape[-1]
+    output_shape = coeffs.shape[:-1]
+    n_flat = math.prod(output_shape) if output_shape else 1
+    coeffs_flat = coeffs.reshape(n_flat, m)
+    c_flat = coeffs_flat[:, 0]  # constant term
+
+    # 1. Taylor coefficients of g at center (batched natively)
+    g_coeffs = taylor_coefficients(func, c_flat, K)  # (n_flat, K+1)
+
+    # 2. Extract per-variable shifted coefficients
+    uniform_order = len(set(leaf_order)) == 1 and K == leaf_order[0]
+    if uniform_order and m == 1 + d * K:
+        var_coeffs = coeffs_flat[:, 1:].reshape(n_flat, d, K)
+    else:
+        idx_map = onp.zeros((d, K), dtype=onp.intp)
+        for i in range(d):
+            for k_deg in range(1, K + 1):
+                idx = _unmixed_canonical_index(i, k_deg, leaf_shapes, leaf_order)
+                idx_map[i, k_deg - 1] = idx if idx >= 0 else 0
+        var_coeffs = coeffs_flat[:, idx_map.reshape(-1)].reshape(n_flat, d, K)
+
+    # 3. Compose via Horner
+    result = _compose_1d_batch(g_coeffs, var_coeffs, K)  # (n_flat, d, K+1)
+
+    # 4. Assemble output
+    if uniform_order and m == 1 + d * K:
+        g_c = result[:, 0, 0:1]
+        per_var_out = result[:, :, 1:].reshape(n_flat, d * K)
+        out_coeffs = jnp.concatenate([g_c, per_var_out], axis=-1)
+    else:
+        canonical_mia = unmixed_leaf_exponents(leaf_shapes, leaf_order=tuple(leaf_order))
+        num_out = canonical_mia.num_monomials
+        out_coeffs = jnp.zeros((n_flat, num_out), dtype=coeffs.dtype)
+        out_coeffs = out_coeffs.at[:, 0].set(result[:, 0, 0])
+        out_indices = idx_map.reshape(-1)
+        values = result[:, :, 1:].reshape(n_flat, -1)
+        out_coeffs = out_coeffs.at[:, out_indices].set(values)
+
+    if output_shape:
+        out_coeffs = out_coeffs.reshape(*output_shape, m)
+    else:
+        out_coeffs = out_coeffs[0]
+
+    return out_coeffs
+
+
+# ---------------------------------------------------------------------------
 # UnmixedTensorPolynomial
 # ---------------------------------------------------------------------------
 
@@ -290,11 +366,9 @@ class UnmixedTensorPolynomial(TensorPolynomial):
 
         valid = source_to_target >= 0
         canonical_indices = onp.where(valid, source_to_target, 0)
-        scatter_matrix = jax.nn.one_hot(
-            jnp.asarray(canonical_indices), num_canonical, dtype=self.dtype
-        )
         masked_coeffs = jnp.where(jnp.array(valid), self.coeffs, 0.0)
-        new_coeffs = masked_coeffs @ scatter_matrix
+        new_coeffs = jnp.zeros((*self.coeffs.shape[:-1], num_canonical), dtype=self.dtype)
+        new_coeffs = new_coeffs.at[..., jnp.asarray(canonical_indices)].add(masked_coeffs)
 
         return UnmixedTensorPolynomial(
             new_coeffs,
@@ -312,101 +386,22 @@ class UnmixedTensorPolynomial(TensorPolynomial):
     def compose_univariate(self, func, max_order=None):
         r"""Compute g(p(x)) decomposed into d independent 1D compositions.
 
-        Since p has only unmixed terms, write:
-
-            p(x) = c + sum_{i=1}^{d} q_i(x_i - x_{0,i})
-
-        where each q_i is a univariate polynomial in (x_i - center_i).
-
-        Instead of running the full Taylor recurrence d times (once per
-        variable), we:
-        1. Compute Taylor coefficients a_k = g^(k)(c)/k! once at center
-        2. Compose each q_i with g using truncated polynomial arithmetic:
-           h(t) = sum_{k=0}^{K} a_k * q_i(t)^k
-
-        For single-leaf uniform-order inputs (the common PINN case), the
-        canonical unmixed ordering is perfectly regular: index 1+i*K+(k-1)
-        for variable i, degree k. This allows replacing XLA gather/scatter
-        with simple slice/concatenate.
-
-        Cost: O(n_flat * K) for the recurrence + O(n_flat * d * K^2) for
-        the polynomial compositions.
+        Delegates to :func:`unmixed_compose_coeffs` for the raw coefficient
+        computation and wraps the result in a new UnmixedTensorPolynomial.
         """
         per_var_order = max_order if max_order is not None else self.max_order
-        if isinstance(per_var_order, tuple):
-            order = max(per_var_order)
-        else:
-            order = per_var_order
-        K = order
+        K = max(per_var_order) if isinstance(per_var_order, tuple) else per_var_order
 
-        output_shape = self._output_shape
-        c = self.constant_term  # (*output_shape,)
-        d = self.d
+        new_coeffs = unmixed_compose_coeffs(
+            self.coeffs, func, self.d, K,
+            self._leaf_shapes, self.leaf_order,
+        )
 
-        n_flat = math.prod(output_shape) if output_shape else 1
-        c_flat = c.reshape(-1) if output_shape else c[None]
-
-        # 1. Compute Taylor coefficients of g at center (once, not d times).
-        #    g_coeffs[j, k] = g^(k)(c_j) / k!
-        #    taylor_coefficients natively handles batched c via ... indexing,
-        #    so we call it directly instead of vmapping over scalars.
-        g_coeffs = taylor_coefficients(func, c_flat, K)  # (n_flat, K+1)
-
-        # 2. Extract per-variable shifted coefficients from self.
-        #    b[j, i, k-1] = coefficient of (x_i - center_i)^k for output j
-        m = self.num_monomials
-        leaf_shapes = self._leaf_shapes
-        coeffs_flat = self.coeffs.reshape(n_flat, m)  # (n_flat, m)
-
-        # Fast path: single-leaf uniform-order case.
-        # Canonical ordering: [constant, var0_deg1, var0_deg2, ..., var0_degK,
-        #                      var1_deg1, ..., var{d-1}_degK]
-        # So coeffs[:, 1:].reshape(n_flat, d, K) gives per-var coeffs directly.
-        uniform_order = len(set(self.leaf_order)) == 1 and K == self.leaf_order[0]
-        if uniform_order and m == 1 + d * K:
-            var_coeffs = coeffs_flat[:, 1:].reshape(n_flat, d, K)
-        else:
-            # General case: use index map
-            idx_map = onp.zeros((d, K), dtype=onp.intp)
-            for i in range(d):
-                for k in range(1, K + 1):
-                    idx = _unmixed_canonical_index(
-                        i, k, leaf_shapes, self.leaf_order
-                    )
-                    idx_map[i, k - 1] = idx if idx >= 0 else 0
-            var_coeffs = coeffs_flat[:, idx_map.reshape(-1)].reshape(
-                n_flat, d, K
-            )
-
-        # 3. Compose g with each variable's polynomial using power-building.
-        result = _compose_1d_batch(g_coeffs, var_coeffs, K)  # (n_flat, d, K+1)
-
-        # 4. Assemble output unmixed polynomial coefficients.
         canonical_mia = unmixed_leaf_exponents(
             self._leaf_shapes, leaf_order=self.leaf_order
         )
-
-        if uniform_order and m == 1 + d * K:
-            # Fast path: constant + flat per-variable coefficients
-            g_c = result[:, 0, 0:1]  # (n_flat, 1) — constant term g(c)
-            per_var_out = result[:, :, 1:].reshape(n_flat, d * K)
-            out_coeffs = jnp.concatenate([g_c, per_var_out], axis=-1)
-        else:
-            # General case: scatter via index map
-            num_out = canonical_mia.num_monomials
-            out_coeffs = jnp.zeros((n_flat, num_out), dtype=self.dtype)
-            out_coeffs = out_coeffs.at[:, 0].set(result[:, 0, 0])
-            out_indices = idx_map.reshape(-1)
-            values = result[:, :, 1:].reshape(n_flat, -1)
-            out_coeffs = out_coeffs.at[:, out_indices].set(values)
-
-        if output_shape:
-            out_coeffs = out_coeffs.reshape(*output_shape, m)
-        else:
-            out_coeffs = out_coeffs[0]
-
         return UnmixedTensorPolynomial(
-            out_coeffs,
+            new_coeffs,
             canonical_mia,
             self.flat_center,
             input_pytree=self.input_pytree,

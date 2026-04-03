@@ -15,6 +15,7 @@ from jax.tree_util import register_pytree_node_class
 from jaxtyping import Array, ArrayLike
 import numpy as onp
 
+from taylax._coeff_ops import mul_coeffs, precompute_mul_scatter, scatter_to_canonical
 from taylax.multiindex import MultiIndex, MultiIndexArray
 from taylax.pytree_utils import (
     PyTreeShape,
@@ -27,6 +28,84 @@ from taylax.pytree_utils import (
 )
 from taylax.tensor_polynomial import TensorPolynomial
 from taylax.univariate import taylor_coefficients, get_univariate_rule, reciprocal_taylor
+
+
+# ---------------------------------------------------------------------------
+# Pure coefficient composition (no TensorPolynomial objects)
+# ---------------------------------------------------------------------------
+
+
+def full_compose_coeffs(coeffs, func, K, mul_scatter_indices, mul_scatter_valid,
+                        num_monomials):
+    """Horner composition for full TP using raw coefficient arrays.
+
+    Computes g(p(x)) where g is a scalar function and p is represented
+    by its coefficient array. Uses lax.scan with raw array carry
+    instead of TensorPolynomial objects.
+
+    Parameters
+    ----------
+    coeffs : Array, shape (*output_shape, m)
+        Input polynomial coefficients.
+    func : callable
+        Scalar univariate function (must be registered in univariate.py).
+    K : int
+        Maximum polynomial order.
+    mul_scatter_indices : array-like, shape (m*m,)
+        Precomputed scatter for canonical × canonical multiplication.
+    mul_scatter_valid : array-like, shape (m*m,)
+        Boolean mask for valid product terms.
+    num_monomials : int
+        Number of monomials (= m = coeffs.shape[-1]).
+
+    Returns
+    -------
+    Array, shape (*output_shape, m)
+        Composed polynomial coefficients.
+    """
+    m = num_monomials
+    output_shape = coeffs.shape[:-1]
+    n_flat = math.prod(output_shape) if output_shape else 1
+    c_flat = coeffs.reshape(n_flat, m)[:, 0]  # constant term
+
+    # Taylor coefficients (batched natively, no vmap needed)
+    g_raw = taylor_coefficients(func, c_flat, K)  # (n_flat, K+1)
+
+    if output_shape:
+        g_shaped = g_raw.reshape(*output_shape, K + 1)
+    else:
+        g_shaped = g_raw[0]  # (K+1,)
+
+    # z = self - c (zero out constant term)
+    z = coeffs.at[..., 0].set(0.0)
+
+    # Horner init: carry = a_K as constant polynomial
+    carry = jnp.zeros_like(coeffs)
+    if output_shape:
+        carry = carry.at[..., 0].set(g_shaped[..., K])
+    else:
+        carry = carry.at[0].set(g_shaped[K])
+
+    def horner_step(carry_coeffs, a_k):
+        new_carry = mul_coeffs(
+            carry_coeffs, z,
+            mul_scatter_indices, mul_scatter_valid, m,
+        )
+        new_carry = new_carry.at[..., 0].add(a_k)
+        return new_carry, None
+
+    if output_shape:
+        scan_as = jnp.moveaxis(g_shaped[..., :K], -1, 0)[::-1]
+    else:
+        scan_as = g_shaped[:K][::-1]
+
+    result, _ = lax.scan(horner_step, carry, scan_as)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# FullTensorPolynomial
+# ---------------------------------------------------------------------------
 
 
 @register_pytree_node_class
@@ -128,12 +207,10 @@ class FullTensorPolynomial(TensorPolynomial):
                 source_to_target[src_idx] = canonical_map[key]
                 valid[src_idx] = True
 
-        scatter_matrix = jax.nn.one_hot(
-            jnp.asarray(source_to_target), num_canonical, dtype=self.dtype
+        canonical_indices = onp.where(valid, source_to_target, 0)
+        new_coeffs = scatter_to_canonical(
+            self.coeffs, canonical_indices, valid, num_canonical
         )
-
-        masked_coeffs = jnp.where(jnp.array(valid), self.coeffs, 0.0)
-        new_coeffs = masked_coeffs @ scatter_matrix
 
         return FullTensorPolynomial(
             new_coeffs,
@@ -151,65 +228,26 @@ class FullTensorPolynomial(TensorPolynomial):
     def compose_univariate(self, func, max_order=None):
         """Compute g(p(x)) using Horner's method with full multiplication.
 
-        1. Get scalar Taylor coefficients from univariate.taylor_coefficients
-        2. Horner: result = a_K + z*(a_{K-1} + z*(...))
-           where z = p - constant_term, using self.mul at each step.
-
-        Parameters
-        ----------
-        func : callable
-            Scalar function (must be registered in univariate.py).
-        max_order : int or tuple[int, ...] or None
-            Maximum order for the result.
+        Delegates to :func:`full_compose_coeffs` for the raw coefficient
+        computation using precomputed mul scatter indices.
         """
         per_var_order = max_order if max_order is not None else self.max_order
-        if isinstance(per_var_order, tuple):
-            order = max(per_var_order)
-        else:
-            order = per_var_order
+        K = max(per_var_order) if isinstance(per_var_order, tuple) else per_var_order
 
-        output_shape = self._output_shape
-        c = self.constant_term
-
-        n_flat = math.prod(output_shape) if output_shape else 1
-        c_flat = c.reshape(-1) if output_shape else c[None]
-
-        # Compute Taylor coefficients for each output component
-        coeffs_raw = jax.vmap(lambda ci: taylor_coefficients(func, ci, order))(c_flat)
-        # coeffs_raw shape: (n_flat, order+1)
-
-        if output_shape:
-            coeffs_raw_shaped = coeffs_raw.reshape(*output_shape, order + 1)
-        else:
-            coeffs_raw_shaped = coeffs_raw[0]
-
-        z = self - c
-
-        def horner_step(carry, coeff):
-            term = self.__class__.constant(
-                coeff,
-                self.flat_center,
-                self.input_pytree,
-                self.leaf_order,
-            )
-            return carry.mul(z, max_order=per_var_order) + term, None
-
-        if output_shape:
-            init_coeff = coeffs_raw_shaped[..., order]
-            scan_coeffs = jnp.moveaxis(coeffs_raw_shaped[..., :order], -1, 0)[::-1]
-        else:
-            init_coeff = coeffs_raw_shaped[order]
-            scan_coeffs = coeffs_raw_shaped[:order][::-1]
-
-        init = self.__class__.constant(
-            init_coeff,
-            self.flat_center,
-            self.input_pytree,
-            self.leaf_order,
+        scatter_indices, scatter_valid = precompute_mul_scatter(self.multiindices)
+        new_coeffs = full_compose_coeffs(
+            self.coeffs, func, K,
+            scatter_indices, scatter_valid, self.num_monomials,
         )
-        result, _ = lax.scan(horner_step, init, scan_coeffs)
 
-        return result
+        return FullTensorPolynomial(
+            new_coeffs,
+            self.multiindices,
+            self.flat_center,
+            input_pytree=self.input_pytree,
+            output_pytree=self.output_pytree,
+            leaf_order=self.leaf_order,
+        )
 
 
 # ---------------------------------------------------------------------------

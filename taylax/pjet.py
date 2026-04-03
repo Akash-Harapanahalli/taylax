@@ -1,11 +1,12 @@
 """Jaxpr interpreter for TensorPolynomial propagation.
 
-Traces JAX functions and propagates TensorPolynomial objects through
-the computation graph. Structural operations (reshape, transpose, etc.)
-are handled by a global registry. Arithmetic and composition operations
-delegate to methods on the TensorPolynomial subclass.
+Traces JAX functions and propagates raw coefficient arrays through
+the computation graph. Static metadata (multiindices, center, scatter
+indices) is computed once in PjetConfig; only raw jnp.ndarray
+coefficient arrays flow through the interpreter loop.
 """
 
+import dataclasses
 from functools import wraps
 from typing import Any, Callable
 
@@ -27,7 +28,14 @@ from jax._src.util import safe_map
 from jax.extend.core import Primitive
 from jax._src.debugging import debug_callback_p
 from jaxtyping import Array
+import numpy as onp
 
+from taylax._coeff_ops import (
+    lift_to_coeff,
+    mul_coeffs,
+    precompute_mul_scatter,
+    scatter_to_canonical,
+)
 from taylax.tensor_polynomial import TensorPolynomial, tensor_polynomial_concatenate
 from taylax.multiindex import MultiIndex, MultiIndexArray
 from taylax.pytree_utils import (
@@ -39,6 +47,71 @@ from taylax.univariate import (
     reciprocal_taylor,
     _reciprocal_func,
 )
+
+
+# ---------------------------------------------------------------------------
+# PjetConfig — static metadata computed once before the interpreter loop
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class PjetConfig:
+    """Pre-computed static metadata for raw-coefficient propagation."""
+    cls: type                          # UnmixedTP or FullTP
+    multiindices: MultiIndexArray
+    flat_center: Array
+    input_pytree: PyTreeShape
+    leaf_order: tuple
+    leaf_shapes: tuple
+    num_monomials: int                 # m
+    d: int
+    max_order: int                     # K = max(leaf_order)
+    dtype: "jnp.dtype"
+    # Precomputed mul scatter (canonical × canonical → canonical)
+    mul_scatter_indices: onp.ndarray   # (m*m,)
+    mul_scatter_valid: onp.ndarray     # (m*m,)
+    # For unmixed fast path
+    uniform_order: bool
+
+
+def _make_config(tp: TensorPolynomial, max_order) -> PjetConfig:
+    """Build PjetConfig from a TensorPolynomial and effective max_order."""
+    cls = type(tp)
+    multiindices = tp.multiindices
+    flat_center = tp.flat_center
+    input_pytree = tp.input_pytree
+    leaf_order = tuple(max_order) if isinstance(max_order, tuple) else tuple(
+        max_order for _ in tp.leaf_order
+    )
+    leaf_shapes = tp._leaf_shapes
+    m = tp.num_monomials
+    d = tp.d
+    K = max(leaf_order)
+    dtype = tp.dtype
+
+    scatter_indices, scatter_valid = precompute_mul_scatter(multiindices)
+
+    uniform_order = len(set(leaf_order)) == 1
+
+    return PjetConfig(
+        cls=cls, multiindices=multiindices, flat_center=flat_center,
+        input_pytree=input_pytree, leaf_order=leaf_order,
+        leaf_shapes=leaf_shapes, num_monomials=m, d=d, max_order=K,
+        dtype=dtype, mul_scatter_indices=scatter_indices,
+        mul_scatter_valid=scatter_valid, uniform_order=uniform_order,
+    )
+
+
+def _wrap_tp(coeffs: Array, cfg: PjetConfig) -> TensorPolynomial:
+    """Wrap a raw coefficient array back into a TensorPolynomial."""
+    return cfg.cls(
+        coeffs,
+        cfg.multiindices,
+        cfg.flat_center,
+        input_pytree=cfg.input_pytree,
+        output_pytree=PyTreeShape.flat(coeffs.shape[:-1]),
+        leaf_order=cfg.leaf_order,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -152,7 +225,30 @@ def pjet_jaxpr(
     propagate_source_info: bool = True,
     output_pytree: "PyTreeShape | None" = None,
 ) -> list[Any]:
-    """Interpreter for Jaxpr with TensorPolynomial arguments."""
+    """Interpreter for Jaxpr — propagates raw coefficient arrays.
+
+    Static metadata is precomputed in PjetConfig. Only raw jnp.ndarray
+    coefficient arrays (shape ``(*output, m)``) flow through the env.
+    TensorPolynomial objects are reconstructed only at final output.
+    """
+
+    # --- Build config from first TP argument ---
+    tp_arg = None
+    if output_pytree is not None:
+        tp_arg = args[0]
+    else:
+        for a in args:
+            if is_tensor_polynomial(a):
+                tp_arg = a
+                break
+    if tp_arg is None:
+        raise ValueError("pjet_jaxpr requires at least one TensorPolynomial input")
+
+    cfg = _make_config(tp_arg, max_order)
+    m = cfg.num_monomials
+
+    # --- Track which Vars hold coefficient arrays ---
+    coeff_vars: set = set()
 
     def read(v: Atom) -> Any:
         return v.val if isinstance(v, Literal) else env[v]
@@ -165,15 +261,22 @@ def pjet_jaxpr(
     env: dict[Var, Any] = {}
     safe_map(write, jaxpr.constvars, consts)
 
+    # Write inputs: store raw coefficient arrays, mark as coeff_vars
     if output_pytree is not None:
         tp = args[0]
-        sliced_args = []
-        for i in range(output_pytree.num_leaves):
+        for i, v in enumerate(jaxpr.invars):
             slc = output_pytree.leaf_slice(i)
-            sliced_args.append(tp[slc])
-        safe_map(write, jaxpr.invars, sliced_args)
+            sliced_tp = tp[slc]
+            write(v, sliced_tp.coeffs)
+            coeff_vars.add(v)
     else:
-        safe_map(write, jaxpr.invars, args)
+        for v, a in zip(jaxpr.invars, args):
+            if is_tensor_polynomial(a):
+                write(v, a.coeffs)
+                coeff_vars.add(v)
+            else:
+                write(v, a)
+
     lu = last_used(jaxpr)
 
     for eqn in jaxpr.eqns:
@@ -182,28 +285,51 @@ def pjet_jaxpr(
         traceback = eqn.source_info.traceback if propagate_source_info else None
 
         with source_info_util.user_context(traceback, name_stack=name_stack):
-            invars = safe_map(read, eqn.invars)
-            if any(is_tensor_polynomial(read(iv)) for iv in eqn.invars):
+            invars_raw = safe_map(read, eqn.invars)
+            is_c = tuple(
+                (isinstance(iv, Var) and iv in coeff_vars) for iv in eqn.invars
+            )
+
+            if any(is_c):
                 handler = _resolve_handler(eqn.primitive)
                 if handler is None:
                     raise NotImplementedError(
                         f"{eqn.primitive} (name: {eqn.primitive.name}) "
                         f"not in tp_registry"
                     )
-                if eqn.primitive in _needs_max_order:
-                    ans = handler(*invars, max_order=max_order, **bind_params)
-                else:
-                    ans = handler(*invars, **bind_params)
-            else:
-                ans = eqn.primitive.bind(*invars, **bind_params)
+                ans = handler(*invars_raw, _is_coeff=is_c, _cfg=cfg, **bind_params)
 
-        if eqn.primitive.multiple_results:
-            safe_map(write, eqn.outvars, ans)
-        else:
-            write(eqn.outvars[0], ans)
+                # Handlers return (result, out_is_coeff) or
+                # ([results], [out_is_coeff]) for multiple_results
+                if eqn.primitive.multiple_results:
+                    results, out_flags = ans
+                    safe_map(write, eqn.outvars, results)
+                    for v, flag in zip(eqn.outvars, out_flags):
+                        if flag:
+                            coeff_vars.add(v)
+                else:
+                    result, out_flag = ans
+                    write(eqn.outvars[0], result)
+                    if out_flag:
+                        coeff_vars.add(eqn.outvars[0])
+            else:
+                ans = eqn.primitive.bind(*invars_raw, **bind_params)
+                if eqn.primitive.multiple_results:
+                    safe_map(write, eqn.outvars, ans)
+                else:
+                    write(eqn.outvars[0], ans)
+
         clean_up_dead_vars(eqn, env, lu)
 
-    return safe_map(read, jaxpr.outvars)
+    # Wrap outputs back into TensorPolynomials
+    outputs = []
+    for v in jaxpr.outvars:
+        val = read(v)
+        if isinstance(v, Var) and v in coeff_vars:
+            outputs.append(_wrap_tp(val, cfg))
+        else:
+            outputs.append(val)
+    return outputs
 
 
 def _resolve_handler(primitive: Primitive):
@@ -214,10 +340,20 @@ def _resolve_handler(primitive: Primitive):
     for prim, h in tp_registry.items():
         if prim.name == primitive.name:
             tp_registry[primitive] = h
-            if prim in _needs_max_order:
-                _needs_max_order.add(primitive)
             return h
     return None
+
+
+# ---------------------------------------------------------------------------
+# Helper: lift non-coefficient args to coefficient arrays
+# ---------------------------------------------------------------------------
+
+
+def _lift(arg, is_c, m, dtype):
+    """If arg is not a coefficient array, lift it to one (constant poly)."""
+    if is_c:
+        return arg
+    return lift_to_coeff(arg, m, dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -225,110 +361,62 @@ def _resolve_handler(primitive: Primitive):
 # ---------------------------------------------------------------------------
 
 
-def _make_tp_passthrough(primitive: Primitive):
+def _make_passthrough(primitive: Primitive):
     """Handler that applies the primitive to coefficients directly."""
 
-    def _handler(*args, **kwargs):
-        ref = None
-        for a in jax.tree_util.tree_leaves(args, is_leaf=is_tensor_polynomial):
-            if is_tensor_polynomial(a):
-                ref = a
-                break
-        if ref is None:
-            return primitive.bind(*args, **kwargs)
-
-        getcoeffs = lambda x: x.coeffs if is_tensor_polynomial(x) else x
-        args_coeffs = jax.tree_util.tree_map(
-            getcoeffs, args, is_leaf=is_tensor_polynomial
-        )
-        new_coeffs = primitive.bind(*args_coeffs, **kwargs)
-
-        return type(ref)(
-            new_coeffs,
-            ref.multiindices,
-            ref.flat_center,
-            input_pytree=ref.input_pytree,
-            output_pytree=ref.output_pytree,
-            leaf_order=ref.leaf_order,
-        )
+    def _handler(*args, _is_coeff, _cfg, **kwargs):
+        return primitive.bind(*args, **kwargs), any(_is_coeff)
 
     tp_registry[primitive] = _handler
 
 
-_make_tp_passthrough(lax.copy_p)
-_make_tp_passthrough(lax.iota_p)
-_make_tp_passthrough(lax.convert_element_type_p)
-_make_tp_passthrough(debug_callback_p)
+_make_passthrough(lax.copy_p)
+_make_passthrough(lax.iota_p)
+_make_passthrough(lax.convert_element_type_p)
+_make_passthrough(debug_callback_p)
 
 
 # --- Structural operations ---
 
 
-def _make_tp_structural_p(primitive, adapt_coeff_kwargs):
+def _make_structural(primitive, adapt_kwargs):
     """Factory for structural operations that preserve polynomial structure."""
 
-    def _tp_p(*args, **kwargs):
-        ref_tp = None
-        for arg in args:
-            if is_tensor_polynomial(arg):
-                ref_tp = arg
-                break
-        if ref_tp is None:
-            return primitive.bind(*args, **kwargs)
+    def _handler(*args, _is_coeff, _cfg, **kwargs):
+        m = _cfg.num_monomials
+        adapted = adapt_kwargs(kwargs, m, args[0].ndim - 1 if _is_coeff[0] else None)
+        lifted = [_lift(a, ic, m, _cfg.dtype) for a, ic in zip(args, _is_coeff)]
+        result = primitive.bind(*lifted, **adapted)
+        return result, True
 
-        def _lift(arg):
-            if is_tensor_polynomial(arg):
-                return arg.coeffs
-            if jnp.ndim(arg) < ref_tp.coeffs.ndim:
-                m = ref_tp.num_monomials
-                return jnp.concatenate(
-                    [arg[..., None], jnp.zeros((*jnp.shape(arg), m - 1))], axis=-1
-                )
-            return arg
-
-        coeff_kwargs = adapt_coeff_kwargs(kwargs, ref_tp)
-        args_coeffs = [_lift(arg) for arg in args]
-        new_coeffs = primitive.bind(*args_coeffs, **coeff_kwargs)
-
-        return type(ref_tp)(
-            new_coeffs,
-            ref_tp.multiindices,
-            ref_tp.flat_center,
-            input_pytree=ref_tp.input_pytree,
-            output_pytree=PyTreeShape.flat(new_coeffs.shape[:-1]),
-            leaf_order=ref_tp.leaf_order,
-        )
-
-    tp_registry[primitive] = _tp_p
+    tp_registry[primitive] = _handler
 
 
-def _adapt_reshape(kwargs, tp):
-    m = tp.num_monomials
+def _adapt_reshape(kwargs, m, output_rank):
     kw = {**kwargs, "new_sizes": (*kwargs["new_sizes"], m)}
     if kwargs.get("dimensions") is not None:
-        kw["dimensions"] = (*kwargs["dimensions"], len(tp._output_shape))
+        kw["dimensions"] = (*kwargs["dimensions"], output_rank)
     return kw
 
 
-def _adapt_transpose(kwargs, tp):
-    return {**kwargs, "permutation": (*kwargs["permutation"], len(tp._output_shape))}
+def _adapt_transpose(kwargs, m, output_rank):
+    return {**kwargs, "permutation": (*kwargs["permutation"], output_rank)}
 
 
-def _adapt_squeeze(kwargs, tp):
+def _adapt_squeeze(kwargs, m, output_rank):
     return kwargs
 
 
-def _adapt_broadcast_in_dim(kwargs, tp):
+def _adapt_broadcast_in_dim(kwargs, m, output_rank):
     shape = kwargs["shape"]
     return {
         **kwargs,
-        "shape": (*shape, tp.num_monomials),
+        "shape": (*shape, m),
         "broadcast_dimensions": (*kwargs["broadcast_dimensions"], len(shape)),
     }
 
 
-def _adapt_slice(kwargs, tp):
-    m = tp.num_monomials
+def _adapt_slice(kwargs, m, output_rank):
     kw = {
         **kwargs,
         "start_indices": (*kwargs["start_indices"], 0),
@@ -339,38 +427,31 @@ def _adapt_slice(kwargs, tp):
     return kw
 
 
-def _adapt_concatenate(kwargs, tp):
+def _adapt_concatenate(kwargs, m, output_rank):
     return kwargs
 
 
-_make_tp_structural_p(lax.reshape_p, _adapt_reshape)
-_make_tp_structural_p(lax.transpose_p, _adapt_transpose)
-_make_tp_structural_p(lax.squeeze_p, _adapt_squeeze)
-_make_tp_structural_p(lax.broadcast_in_dim_p, _adapt_broadcast_in_dim)
-_make_tp_structural_p(lax.slice_p, _adapt_slice)
-_make_tp_structural_p(lax.concatenate_p, _adapt_concatenate)
+_make_structural(lax.reshape_p, _adapt_reshape)
+_make_structural(lax.transpose_p, _adapt_transpose)
+_make_structural(lax.squeeze_p, _adapt_squeeze)
+_make_structural(lax.broadcast_in_dim_p, _adapt_broadcast_in_dim)
+_make_structural(lax.slice_p, _adapt_slice)
+_make_structural(lax.concatenate_p, _adapt_concatenate)
 
 
 # --- Pad ---
 
 
-def _tp_pad_p(operand, padding_value, *, padding_config):
-    if not is_tensor_polynomial(operand) and not is_tensor_polynomial(padding_value):
-        return lax.pad(operand, padding_value, padding_config)
+def _handle_pad(*args, _is_coeff, _cfg, padding_config):
+    operand, padding_value = args
+    if not any(_is_coeff):
+        return lax.pad(operand, padding_value, padding_config), False
 
-    ref = operand if is_tensor_polynomial(operand) else padding_value
-    m = ref.num_monomials
+    m = _cfg.num_monomials
+    op_coeffs = operand if _is_coeff[0] else lift_to_coeff(operand, m, _cfg.dtype)
 
-    if is_tensor_polynomial(operand):
-        op_coeffs = operand.coeffs
-    else:
-        op_arr = jnp.asarray(operand)
-        op_coeffs = (
-            jnp.zeros((*op_arr.shape, m), dtype=op_arr.dtype).at[..., 0].set(op_arr)
-        )
-
-    if is_tensor_polynomial(padding_value):
-        pv_coeffs = padding_value.coeffs
+    if _is_coeff[1]:
+        pv_coeffs = padding_value
     else:
         pv_arr = jnp.asarray(padding_value)
         pv_coeffs = jnp.zeros(m, dtype=pv_arr.dtype).at[0].set(pv_arr)
@@ -379,69 +460,47 @@ def _tp_pad_p(operand, padding_value, *, padding_config):
         lax.pad, in_axes=(-1, 0, None), out_axes=-1
     )(op_coeffs, pv_coeffs, padding_config)
 
-    return type(ref)(
-        new_coeffs,
-        ref.multiindices,
-        ref.flat_center,
-        input_pytree=ref.input_pytree,
-        output_pytree=PyTreeShape.flat(new_coeffs.shape[:-1]),
-        leaf_order=ref.leaf_order,
-    )
+    return new_coeffs, True
 
 
-tp_registry[lax.pad_p] = _tp_pad_p
+tp_registry[lax.pad_p] = _handle_pad
 
 
 # --- Dynamic slice ---
 
 
-def _tp_dynamic_slice_p(x, *start_indices, slice_sizes):
-    if not is_tensor_polynomial(x):
-        return lax.dynamic_slice_p.bind(x, *start_indices, slice_sizes=slice_sizes)
-    m = x.num_monomials
+def _handle_dynamic_slice(x, *start_indices, _is_coeff, _cfg, slice_sizes):
+    if not _is_coeff[0]:
+        return lax.dynamic_slice_p.bind(x, *start_indices, slice_sizes=slice_sizes), False
+    m = _cfg.num_monomials
     new_coeffs = lax.dynamic_slice_p.bind(
-        x.coeffs, *start_indices, 0, slice_sizes=(*slice_sizes, m)
+        x, *start_indices, 0, slice_sizes=(*slice_sizes, m)
     )
-    return type(x)(
-        new_coeffs,
-        x.multiindices,
-        x.flat_center,
-        input_pytree=x.input_pytree,
-        output_pytree=PyTreeShape.flat(new_coeffs.shape[:-1]),
-        leaf_order=x.leaf_order,
-    )
+    return new_coeffs, True
 
 
-tp_registry[lax.dynamic_slice_p] = _tp_dynamic_slice_p
+tp_registry[lax.dynamic_slice_p] = _handle_dynamic_slice
 
 
 # --- Scatter operations ---
 
 
-def _make_tp_scatter_p(primitive):
+def _make_scatter_linear(primitive):
     """Factory for linear scatter operations (scatter, scatter_add)."""
 
-    def _tp_p(operand, scatter_indices, updates, *, dimension_numbers, **kwargs):
-        op_is_tp = is_tensor_polynomial(operand)
-        upd_is_tp = is_tensor_polynomial(updates)
-        if not op_is_tp and not upd_is_tp:
+    def _handler(operand, scatter_indices, updates, *, _is_coeff, _cfg,
+                 dimension_numbers, **kwargs):
+        op_is_c = _is_coeff[0]
+        upd_is_c = _is_coeff[2]  # args are: operand, scatter_indices, updates
+        if not op_is_c and not upd_is_c:
             return primitive.bind(
                 operand, scatter_indices, updates,
                 dimension_numbers=dimension_numbers, **kwargs,
-            )
+            ), False
 
-        ref_tp = operand if op_is_tp else updates
-        m = ref_tp.num_monomials
-
-        def _lift(arg):
-            if is_tensor_polynomial(arg):
-                return arg.coeffs
-            return jnp.concatenate(
-                [arg[..., None], jnp.zeros((*jnp.shape(arg), m - 1))], axis=-1
-            )
-
-        op_coeffs = _lift(operand)
-        upd_coeffs = _lift(updates)
+        m = _cfg.num_monomials
+        op_coeffs = operand if op_is_c else lift_to_coeff(operand, m, _cfg.dtype)
+        upd_coeffs = updates if upd_is_c else lift_to_coeff(updates, m, _cfg.dtype)
 
         dn = dimension_numbers
         mono_ax = upd_coeffs.ndim - 1
@@ -457,224 +516,210 @@ def _make_tp_scatter_p(primitive):
             op_coeffs, scatter_indices, upd_coeffs,
             dimension_numbers=new_dn, **kwargs,
         )
+        return new_coeffs, True
 
-        return type(ref_tp)(
-            new_coeffs,
-            ref_tp.multiindices,
-            ref_tp.flat_center,
-            input_pytree=ref_tp.input_pytree,
-            output_pytree=PyTreeShape.flat(new_coeffs.shape[:-1]),
-            leaf_order=ref_tp.leaf_order,
-        )
-
-    tp_registry[primitive] = _tp_p
+    tp_registry[primitive] = _handler
 
 
-_make_tp_scatter_p(lax.scatter_p)
-_make_tp_scatter_p(lax.scatter_add_p)
+_make_scatter_linear(lax.scatter_p)
+_make_scatter_linear(lax.scatter_add_p)
 
 
-def _make_tp_scatter_nonlinear_p(primitive):
+def _make_scatter_nonlinear(primitive):
     """Factory for non-linear scatter ops (scatter_max, scatter_min)."""
 
-    def _tp_p(operand, scatter_indices, updates, *, dimension_numbers, **kwargs):
-        op_is_tp = is_tensor_polynomial(operand)
-        upd_is_tp = is_tensor_polynomial(updates)
-        if not op_is_tp and not upd_is_tp:
+    def _handler(operand, scatter_indices, updates, *, _is_coeff, _cfg,
+                 dimension_numbers, **kwargs):
+        op_is_c = _is_coeff[0]
+        upd_is_c = _is_coeff[2]
+        if not op_is_c and not upd_is_c:
             return primitive.bind(
                 operand, scatter_indices, updates,
                 dimension_numbers=dimension_numbers, **kwargs,
-            )
+            ), False
 
-        ref_tp = operand if op_is_tp else updates
-        op_val = (
-            operand.evaluate(operand.flat_center) if op_is_tp else jnp.asarray(operand)
-        )
-        upd_val = (
-            updates.evaluate(updates.flat_center) if upd_is_tp else jnp.asarray(updates)
-        )
+        m = _cfg.num_monomials
+        op_val = operand[..., 0] if op_is_c else jnp.asarray(operand)
+        upd_val = updates[..., 0] if upd_is_c else jnp.asarray(updates)
 
         result = primitive.bind(
             op_val, scatter_indices, upd_val,
             dimension_numbers=dimension_numbers, **kwargs,
         )
+        return lift_to_coeff(result, m, _cfg.dtype), True
 
-        return type(ref_tp).constant(
-            result, ref_tp.flat_center, ref_tp.input_pytree, ref_tp.leaf_order,
-        )
-
-    tp_registry[primitive] = _tp_p
+    tp_registry[primitive] = _handler
 
 
-_make_tp_scatter_nonlinear_p(lax.scatter_max_p)
-_make_tp_scatter_nonlinear_p(lax.scatter_min_p)
+_make_scatter_nonlinear(lax.scatter_max_p)
+_make_scatter_nonlinear(lax.scatter_min_p)
 
 
 # --- select_n ---
 
 
-def _tp_select_n_p(pred, *cases):
-    if not any(is_tensor_polynomial(c) for c in cases):
-        return lax.select_n_p.bind(pred, *cases)
+def _handle_select_n(pred, *cases, _is_coeff, _cfg):
+    case_is_c = _is_coeff[1:]  # first arg is pred
+    if not any(case_is_c):
+        return lax.select_n_p.bind(pred, *cases), False
 
-    ref_tp = next(c for c in cases if is_tensor_polynomial(c))
-    m = ref_tp.num_monomials
-
-    def _lift(arg):
-        if is_tensor_polynomial(arg):
-            return arg.coeffs
-        return jnp.concatenate(
-            [arg[..., None], jnp.zeros((*jnp.shape(arg), m - 1))], axis=-1
-        )
-
-    pred_coeffs = jnp.broadcast_to(pred[..., None], (*pred.shape, m))
-    cases_coeffs = [_lift(c) for c in cases]
-    new_coeffs = lax.select_n_p.bind(pred_coeffs, *cases_coeffs)
-
-    return type(ref_tp)(
-        new_coeffs,
-        ref_tp.multiindices,
-        ref_tp.flat_center,
-        input_pytree=ref_tp.input_pytree,
-        output_pytree=PyTreeShape.flat(new_coeffs.shape[:-1]),
-        leaf_order=ref_tp.leaf_order,
-    )
+    m = _cfg.num_monomials
+    pred_bc = jnp.broadcast_to(pred[..., None], (*pred.shape, m))
+    lifted_cases = [c if ic else lift_to_coeff(c, m, _cfg.dtype)
+                    for c, ic in zip(cases, case_is_c)]
+    new_coeffs = lax.select_n_p.bind(pred_bc, *lifted_cases)
+    return new_coeffs, True
 
 
 if hasattr(lax, "select_n_p"):
-    tp_registry[lax.select_n_p] = _tp_select_n_p
+    tp_registry[lax.select_n_p] = _handle_select_n
 
 
 # --- split ---
 
 
-def _tp_split_p(x, *, sizes, axis):
-    if not is_tensor_polynomial(x):
-        return lax.split_p.bind(x, sizes=sizes, axis=axis)
-
-    coeff_chunks = lax.split_p.bind(x.coeffs, sizes=sizes, axis=axis)
-
-    return [
-        type(x)(
-            c,
-            x.multiindices,
-            x.flat_center,
-            input_pytree=x.input_pytree,
-            output_pytree=PyTreeShape.flat(c.shape[:-1]),
-            leaf_order=x.leaf_order,
-        )
-        for c in coeff_chunks
-    ]
+def _handle_split(x, *, _is_coeff, _cfg, sizes, axis):
+    if not _is_coeff[0]:
+        return lax.split_p.bind(x, sizes=sizes, axis=axis), [False] * len(sizes)
+    chunks = lax.split_p.bind(x, sizes=sizes, axis=axis)
+    return chunks, [True] * len(chunks)
 
 
 if hasattr(lax, "split_p"):
-    tp_registry[lax.split_p] = _tp_split_p
+    tp_registry[lax.split_p] = _handle_split
 
 
-# --- pjit ---
+# --- pjit (nested jit) ---
 
 
-def _tp_pjit_p(*args, **bind_params):
+def _handle_pjit(*args, _is_coeff, _cfg, **bind_params):
     bind_jaxpr = bind_params.pop("jaxpr")
     if isinstance(bind_jaxpr, jax.extend.core.ClosedJaxpr):
         bind_jaxpr = bind_jaxpr.jaxpr
-    eff_order = None
-    for a in args:
-        if is_tensor_polynomial(a):
-            eff_order = (
-                a.max_order if eff_order is None else max(eff_order, a.max_order)
-            )
 
-    if eff_order is None:
-        eff_order = 2
-    return pjet_jaxpr(bind_jaxpr, [], *args, max_order=eff_order)
+    # Reconstruct TPs for the recursive call
+    tp_args = []
+    for a, ic in zip(args, _is_coeff):
+        if ic:
+            tp_args.append(_wrap_tp(a, _cfg))
+        else:
+            tp_args.append(a)
+
+    results = pjet_jaxpr(bind_jaxpr, [], *tp_args, max_order=_cfg.leaf_order)
+
+    # Extract coefficients from result TPs
+    out_vals = []
+    out_flags = []
+    for r in results:
+        if is_tensor_polynomial(r):
+            out_vals.append(r.coeffs)
+            out_flags.append(True)
+        else:
+            out_vals.append(r)
+            out_flags.append(False)
+
+    if len(results) == 1:
+        return out_vals[0], out_flags[0]
+    return out_vals, out_flags
 
 
 _jit_primitive = getattr(jax._src.pjit, "jit_p", getattr(jax._src.pjit, "pjit_p", None))
 if _jit_primitive is not None:
-    tp_registry[_jit_primitive] = _tp_pjit_p
+    tp_registry[_jit_primitive] = _handle_pjit
 
 
 # ---------------------------------------------------------------------------
-# Arithmetic — thin dispatchers to TensorPolynomial methods
+# Arithmetic
 # ---------------------------------------------------------------------------
 
 
-def _handle_add(x, y):
-    if is_tensor_polynomial(x):
-        return x.add(y)
-    elif is_tensor_polynomial(y):
-        return y.add(x)
-    return x + y
+def _add_coeff_scalar(coeffs, val, m):
+    """Add a plain value to the constant term of a coefficient array."""
+    val = jnp.asarray(val)
+    bc_shape = jnp.broadcast_shapes(coeffs.shape[:-1], val.shape)
+    val_bc = jnp.broadcast_to(val, bc_shape)
+    x_bc = jnp.broadcast_to(coeffs, (*bc_shape, m))
+    const_col = x_bc[..., 0:1] + val_bc[..., None]
+    return jnp.concatenate([const_col, x_bc[..., 1:]], axis=-1)
+
+
+def _handle_add(x, y, *, _is_coeff, _cfg):
+    xc, yc = _is_coeff
+    if xc and yc:
+        return x + y, True
+    elif xc:
+        return _add_coeff_scalar(x, y, _cfg.num_monomials), True
+    elif yc:
+        return _add_coeff_scalar(y, x, _cfg.num_monomials), True
+    return lax.add(x, y), False
 
 
 tp_registry[lax.add_p] = _handle_add
 tp_registry[ad_util.add_any_p] = _handle_add
 
 
-def _handle_neg(x):
-    if is_tensor_polynomial(x):
-        return x.neg()
-    return -x
+def _handle_neg(x, *, _is_coeff, _cfg):
+    if _is_coeff[0]:
+        return -x, True
+    return lax.neg(x), False
 
 
 tp_registry[lax.neg_p] = _handle_neg
 
 
-def _handle_sub(x, y):
-    if is_tensor_polynomial(x):
-        return x.sub(y)
-    elif is_tensor_polynomial(y):
-        return y.neg().add(x)
-    return x - y
+def _handle_sub(x, y, *, _is_coeff, _cfg):
+    xc, yc = _is_coeff
+    if xc and yc:
+        return x - y, True
+    elif xc:
+        return _add_coeff_scalar(x, -jnp.asarray(y), _cfg.num_monomials), True
+    elif yc:
+        return _add_coeff_scalar(-y, jnp.asarray(x), _cfg.num_monomials), True
+    return lax.sub(x, y), False
 
 
 tp_registry[lax.sub_p] = _handle_sub
 
 
-def _handle_mul(x, y, *, max_order=None):
-    if is_tensor_polynomial(x) and is_tensor_polynomial(y):
-        return x.mul(y, max_order=max_order)
-    elif is_tensor_polynomial(x):
-        return x.scalar_mul(y)
-    elif is_tensor_polynomial(y):
-        return y.scalar_mul(x)
-    return x * y
+def _handle_mul(x, y, *, _is_coeff, _cfg):
+    xc, yc = _is_coeff
+    if xc and yc:
+        return mul_coeffs(
+            x, y, _cfg.mul_scatter_indices, _cfg.mul_scatter_valid, _cfg.num_monomials
+        ), True
+    elif xc:
+        return x * jnp.asarray(y)[..., None], True
+    elif yc:
+        return y * jnp.asarray(x)[..., None], True
+    return lax.mul(x, y), False
 
 
 tp_registry[lax.mul_p] = _handle_mul
-_needs_max_order.add(lax.mul_p)
 
 
-def _handle_integer_pow(x, y: int, *, max_order=None):
-    if not is_tensor_polynomial(x):
-        return lax.integer_pow(x, y)
-
-    order = max_order if max_order is not None else x.max_order
-
+def _handle_integer_pow(x, y: int, *, _is_coeff, _cfg):
+    if not _is_coeff[0]:
+        return lax.integer_pow(x, y), False
     if y == 0:
-        return type(x).constant(
-            jnp.ones(x._output_shape, dtype=x.dtype),
-            x.flat_center, x.input_pytree, x.leaf_order,
-        )
+        return lift_to_coeff(
+            jnp.ones(x.shape[:-1], dtype=x.dtype), _cfg.num_monomials
+        ), True
     if y < 0:
-        raise ValueError(
-            "Negative integer powers not supported for TensorPolynomial"
-        )
+        raise ValueError("Negative integer powers not supported for TensorPolynomial")
     result = x
     for _ in range(y - 1):
-        result = result.mul(x, max_order=order)
-    return result
+        result = mul_coeffs(
+            result, x, _cfg.mul_scatter_indices, _cfg.mul_scatter_valid, _cfg.num_monomials
+        )
+    return result, True
 
 
 tp_registry[lax.integer_pow_p] = _handle_integer_pow
-_needs_max_order.add(lax.integer_pow_p)
 
 if hasattr(lax, "square_p"):
-    def _handle_square(x, *, max_order=None):
-        return _handle_integer_pow(x, 2, max_order=max_order)
+    def _handle_square(x, *, _is_coeff, _cfg):
+        return _handle_integer_pow(x, 2, _is_coeff=_is_coeff, _cfg=_cfg)
     tp_registry[lax.square_p] = _handle_square
-    _needs_max_order.add(lax.square_p)
 
 
 # ---------------------------------------------------------------------------
@@ -682,96 +727,55 @@ if hasattr(lax, "square_p"):
 # ---------------------------------------------------------------------------
 
 
-def _tp_dot_general_array(arr, tp, dim_nums):
-    """Array @ TP: linear operation on coefficients."""
-    new_coeffs = lax.dot_general(arr, tp.coeffs, dimension_numbers=dim_nums)
-    return type(tp)(
-        new_coeffs,
-        tp.multiindices,
-        tp.flat_center,
-        input_pytree=tp.input_pytree,
-        output_pytree=PyTreeShape.flat(new_coeffs.shape[:-1]),
-        leaf_order=tp.leaf_order,
-    )
-
-
-def _handle_dot_general(A, B, *, max_order=None, **kwargs):
+def _handle_dot_general(A, B, *, _is_coeff, _cfg, **kwargs):
     dimension_numbers = kwargs["dimension_numbers"]
-    (lhs_contracting, rhs_contracting), (lhs_batch, rhs_batch) = dimension_numbers
+    (lhs_c, rhs_c), (lhs_b, rhs_b) = dimension_numbers
+    ac, bc = _is_coeff
 
-    if not is_tensor_polynomial(A) and is_tensor_polynomial(B):
-        return _tp_dot_general_array(jnp.asarray(A), B, dimension_numbers)
+    if not ac and bc:
+        # Array × Coeff: linear operation on coefficients
+        result = lax.dot_general(jnp.asarray(A), B, dimension_numbers=dimension_numbers)
+        return result, True
 
-    if is_tensor_polynomial(A) and not is_tensor_polynomial(B):
+    if ac and not bc:
+        # Coeff × Array: swap, compute, transpose back
         B_arr = jnp.asarray(B)
-        swapped_dims = ((rhs_contracting, lhs_contracting), (rhs_batch, lhs_batch))
-        result = _tp_dot_general_array(B_arr, A, swapped_dims)
+        swapped_dims = ((rhs_c, lhs_c), (rhs_b, lhs_b))
+        result = lax.dot_general(B_arr, A, dimension_numbers=swapped_dims)
 
-        nb = len(lhs_batch)
-        n_rem_A = len(A._output_shape) - len(lhs_contracting) - len(lhs_batch)
-        n_rem_B = B_arr.ndim - len(rhs_contracting) - len(rhs_batch)
+        nb = len(lhs_b)
+        n_rem_A = A.ndim - 1 - len(lhs_c) - len(lhs_b)  # -1 for monomial dim
+        n_rem_B = B_arr.ndim - len(rhs_c) - len(rhs_b)
 
         if n_rem_A > 0 and n_rem_B > 0:
             perm = (
                 *range(nb),
                 *range(nb + n_rem_B, nb + n_rem_B + n_rem_A),
                 *range(nb, nb + n_rem_B),
-                nb + n_rem_A + n_rem_B,
+                nb + n_rem_A + n_rem_B,  # monomial dim stays last
             )
-            new_coeffs = jnp.transpose(result.coeffs, perm)
-            return type(result)(
-                new_coeffs,
-                result.multiindices,
-                result.flat_center,
-                input_pytree=result.input_pytree,
-                output_pytree=PyTreeShape.flat(new_coeffs.shape[:-1]),
-                leaf_order=result.leaf_order,
-            )
-        return result
+            result = jnp.transpose(result, perm)
+        return result, True
 
-    if is_tensor_polynomial(A) and is_tensor_polynomial(B):
-        if A.d != B.d:
-            raise ValueError(f"Domain dimensions must match: {A.d} vs {B.d}")
-
-        leaf_order = max_leaf_order(A.leaf_order, B.leaf_order)
-
-        d = A.d
-        m1 = A.num_monomials
-        m2 = B.num_monomials
-
-        product_mia = MultiIndexArray(
-            (
-                A.multiindices.to_numpy()[:, :, None]
-                + B.multiindices.to_numpy()[:, None, :]
-            ).reshape(d, m1 * m2)
-        )
-
-        contract_over_m2 = jax.vmap(
+    if ac and bc:
+        # Coeff × Coeff: vmap dot over monomial dims, then scatter
+        m = _cfg.num_monomials
+        vmap_m2 = jax.vmap(
             lambda a, b: lax.dot_general(a, b, dimension_numbers=dimension_numbers),
             (None, -1), -1,
         )
-        contract_over_m1m2 = jax.vmap(contract_over_m2, (-1, None), -1)
-        result_coeffs_mm = contract_over_m1m2(A.coeffs, B.coeffs)
-        result_coeffs = result_coeffs_mm.reshape(*result_coeffs_mm.shape[:-2], m1 * m2)
-
-        keep_mask = check_leaf_bounds(product_mia, A._leaf_shapes, leaf_order)
-        kept_coeffs = jnp.where(keep_mask, result_coeffs, 0.0)
-
-        result = type(A)(
-            kept_coeffs,
-            product_mia,
-            A.flat_center,
-            input_pytree=A.input_pytree,
-            output_pytree=PyTreeShape.flat(kept_coeffs.shape[:-1]),
-            leaf_order=leaf_order,
+        vmap_m1m2 = jax.vmap(vmap_m2, (-1, None), -1)
+        result_mm = vmap_m1m2(A, B)
+        result_flat = result_mm.reshape(*result_mm.shape[:-2], m * m)
+        result = scatter_to_canonical(
+            result_flat, _cfg.mul_scatter_indices, _cfg.mul_scatter_valid, m,
         )
-        return result.to_canonical(leaf_order)
+        return result, True
 
-    return lax.dot_general_p.bind(A, B, **kwargs)
+    return lax.dot_general_p.bind(A, B, **kwargs), False
 
 
 tp_registry[lax.dot_general_p] = _handle_dot_general
-_needs_max_order.add(lax.dot_general_p)
 
 
 # ---------------------------------------------------------------------------
@@ -779,47 +783,39 @@ _needs_max_order.add(lax.dot_general_p)
 # ---------------------------------------------------------------------------
 
 
-def _handle_reduce_sum(x, *, axes, **kwargs):
-    if not is_tensor_polynomial(x):
-        return lax.reduce_sum_p.bind(x, axes=axes, **kwargs)
-    new_coeffs = jnp.sum(x.coeffs, axis=axes)
-    return type(x)(
-        new_coeffs,
-        x.multiindices,
-        x.flat_center,
-        input_pytree=x.input_pytree,
-        output_pytree=PyTreeShape.flat(new_coeffs.shape[:-1]),
-        leaf_order=x.leaf_order,
-    )
+def _handle_reduce_sum(x, *, _is_coeff, _cfg, axes, **kwargs):
+    if not _is_coeff[0]:
+        return lax.reduce_sum_p.bind(x, axes=axes, **kwargs), False
+    return jnp.sum(x, axis=axes), True
 
 
 tp_registry[lax.reduce_sum_p] = _handle_reduce_sum
 
 
-def _handle_reduce_max(x, *, axes, **kwargs):
-    if not is_tensor_polynomial(x):
-        return lax.reduce_max_p.bind(x, axes=axes, **kwargs)
-    val = x.evaluate(x.flat_center)
+def _handle_reduce_max(x, *, _is_coeff, _cfg, axes, **kwargs):
+    if not _is_coeff[0]:
+        return lax.reduce_max_p.bind(x, axes=axes, **kwargs), False
+    val = x[..., 0]  # constant term = f(center)
     result = jnp.max(val, axis=axes)
-    return type(x).constant(result, x.flat_center, x.input_pytree, x.leaf_order)
+    return lift_to_coeff(result, _cfg.num_monomials, _cfg.dtype), True
 
 
 tp_registry[lax.reduce_max_p] = _handle_reduce_max
 
 
-def _handle_reduce_min(x, *, axes, **kwargs):
-    if not is_tensor_polynomial(x):
-        return lax.reduce_min_p.bind(x, axes=axes, **kwargs)
-    val = x.evaluate(x.flat_center)
+def _handle_reduce_min(x, *, _is_coeff, _cfg, axes, **kwargs):
+    if not _is_coeff[0]:
+        return lax.reduce_min_p.bind(x, axes=axes, **kwargs), False
+    val = x[..., 0]
     result = jnp.min(val, axis=axes)
-    return type(x).constant(result, x.flat_center, x.input_pytree, x.leaf_order)
+    return lift_to_coeff(result, _cfg.num_monomials, _cfg.dtype), True
 
 
 tp_registry[lax.reduce_min_p] = _handle_reduce_min
 
 
 # ---------------------------------------------------------------------------
-# Univariate functions — thin dispatchers to compose_univariate
+# Univariate functions — compose_univariate via raw coefficient functions
 # ---------------------------------------------------------------------------
 
 
@@ -827,13 +823,26 @@ def _register_univariate(primitive: Primitive, func: Callable) -> None:
     """Register a JAX primitive as a univariate function for TP composition."""
     _univariate_prim_to_func[primitive] = func
 
-    def _handler(x, *, max_order=None, accuracy=None):
-        if not is_tensor_polynomial(x):
-            return primitive.bind(x)
-        return x.compose_univariate(func, max_order=max_order)
+    def _handler(x, *, _is_coeff, _cfg, accuracy=None):
+        if not _is_coeff[0]:
+            return primitive.bind(x), False
+
+        # Dispatch to the right compose function based on TP subclass
+        from taylax.unmixed import UnmixedTensorPolynomial, unmixed_compose_coeffs
+        from taylax.full import FullTensorPolynomial, full_compose_coeffs
+
+        if _cfg.cls is UnmixedTensorPolynomial:
+            result = unmixed_compose_coeffs(
+                x, func, _cfg.d, _cfg.max_order, _cfg.leaf_shapes, _cfg.leaf_order,
+            )
+        else:
+            result = full_compose_coeffs(
+                x, func, _cfg.max_order,
+                _cfg.mul_scatter_indices, _cfg.mul_scatter_valid, _cfg.num_monomials,
+            )
+        return result, True
 
     tp_registry[primitive] = _handler
-    _needs_max_order.add(primitive)
 
 
 _register_univariate(lax.exp_p, jnp.exp)
@@ -851,123 +860,157 @@ _register_univariate(lax.atan_p, jnp.arctan)
 # --- abs (non-smooth, center evaluation) ---
 
 
-def _handle_abs(x):
-    if not is_tensor_polynomial(x):
-        return jnp.abs(x)
-    # Piecewise: inherit coefficients from the active branch at center
-    pred = x.evaluate(x.flat_center) >= 0  # (*output_shape,)
-    pred_bc = pred[..., None]  # broadcast over monomial dim
-    new_coeffs = jnp.where(pred_bc, x.coeffs, -x.coeffs)
-    return type(x)(
-        new_coeffs,
-        x.multiindices,
-        x.flat_center,
-        input_pytree=x.input_pytree,
-        output_pytree=x.output_pytree,
-        leaf_order=x.leaf_order,
-    )
+def _handle_abs(x, *, _is_coeff, _cfg):
+    if not _is_coeff[0]:
+        return jnp.abs(x), False
+    pred = x[..., 0] >= 0  # sign at center
+    pred_bc = pred[..., None]
+    return jnp.where(pred_bc, x, -x), True
 
 
 tp_registry[lax.abs_p] = _handle_abs
 
 
-# --- div: x / y via reciprocal + mul ---
+# --- div: x / y via reciprocal compose + mul ---
 
 
-def _handle_div(x, y, *, max_order=None):
-    recip_y = y.compose_univariate(_reciprocal_func, max_order=max_order) if is_tensor_polynomial(y) else 1.0 / jnp.asarray(y)
-    if is_tensor_polynomial(x):
-        if is_tensor_polynomial(recip_y):
-            return x.mul(recip_y, max_order=max_order)
-        else:
-            return x.scalar_mul(recip_y)
+def _compose_recip(coeffs, cfg):
+    """Compose with reciprocal function, dispatching by TP class."""
+    from taylax.unmixed import UnmixedTensorPolynomial, unmixed_compose_coeffs
+    from taylax.full import FullTensorPolynomial, full_compose_coeffs
+
+    if cfg.cls is UnmixedTensorPolynomial:
+        return unmixed_compose_coeffs(
+            coeffs, _reciprocal_func, cfg.d, cfg.max_order,
+            cfg.leaf_shapes, cfg.leaf_order,
+        )
     else:
-        return recip_y.scalar_mul(jnp.asarray(x))
+        return full_compose_coeffs(
+            coeffs, _reciprocal_func, cfg.max_order,
+            cfg.mul_scatter_indices, cfg.mul_scatter_valid, cfg.num_monomials,
+        )
+
+
+def _handle_div(x, y, *, _is_coeff, _cfg):
+    xc, yc = _is_coeff
+    if yc:
+        recip_y = _compose_recip(y, _cfg)
+    else:
+        recip_y = 1.0 / jnp.asarray(y)
+
+    if xc and yc:
+        return mul_coeffs(
+            x, recip_y, _cfg.mul_scatter_indices, _cfg.mul_scatter_valid, _cfg.num_monomials
+        ), True
+    elif xc:
+        return x * jnp.asarray(recip_y)[..., None], True
+    else:
+        return recip_y * jnp.asarray(x)[..., None], True
 
 
 tp_registry[lax.div_p] = _handle_div
-_needs_max_order.add(lax.div_p)
 
 
 # --- pow: x^y = exp(y * log(x)) ---
 
 
-def _handle_pow(x, y, *, max_order=None):
-    order = max_order
-    if order is None:
-        order = None
-        if is_tensor_polynomial(x):
-            order = x.max_order
-        if is_tensor_polynomial(y):
-            order = y.max_order if order is None else max(order, y.max_order)
-        if order is None:
-            order = 2
+def _compose_log(coeffs, cfg):
+    from taylax.unmixed import UnmixedTensorPolynomial, unmixed_compose_coeffs
+    from taylax.full import FullTensorPolynomial, full_compose_coeffs
 
-    log_x = x.compose_univariate(jnp.log, max_order=order) if is_tensor_polynomial(x) else jnp.log(jnp.asarray(x))
-    y_log_x = _handle_mul(y, log_x, max_order=order)
-    if is_tensor_polynomial(y_log_x):
-        return y_log_x.compose_univariate(jnp.exp, max_order=order)
-    return jnp.exp(y_log_x)
+    if cfg.cls is UnmixedTensorPolynomial:
+        return unmixed_compose_coeffs(
+            coeffs, jnp.log, cfg.d, cfg.max_order, cfg.leaf_shapes, cfg.leaf_order,
+        )
+    else:
+        return full_compose_coeffs(
+            coeffs, jnp.log, cfg.max_order,
+            cfg.mul_scatter_indices, cfg.mul_scatter_valid, cfg.num_monomials,
+        )
+
+
+def _compose_exp(coeffs, cfg):
+    from taylax.unmixed import UnmixedTensorPolynomial, unmixed_compose_coeffs
+    from taylax.full import FullTensorPolynomial, full_compose_coeffs
+
+    if cfg.cls is UnmixedTensorPolynomial:
+        return unmixed_compose_coeffs(
+            coeffs, jnp.exp, cfg.d, cfg.max_order, cfg.leaf_shapes, cfg.leaf_order,
+        )
+    else:
+        return full_compose_coeffs(
+            coeffs, jnp.exp, cfg.max_order,
+            cfg.mul_scatter_indices, cfg.mul_scatter_valid, cfg.num_monomials,
+        )
+
+
+def _handle_pow(x, y, *, _is_coeff, _cfg):
+    xc, yc = _is_coeff
+
+    if xc:
+        log_x = _compose_log(x, _cfg)
+    else:
+        log_x = jnp.log(jnp.asarray(x))
+
+    # y * log(x)
+    if yc and isinstance(log_x, jnp.ndarray) and log_x.ndim > 0 and log_x.shape[-1] == _cfg.num_monomials:
+        # coeff * coeff
+        y_log_x = mul_coeffs(
+            y, log_x, _cfg.mul_scatter_indices, _cfg.mul_scatter_valid, _cfg.num_monomials
+        )
+        is_coeff_yl = True
+    elif yc:
+        y_log_x = y * jnp.asarray(log_x)[..., None]
+        is_coeff_yl = True
+    elif xc:
+        y_log_x = log_x * jnp.asarray(y)[..., None]
+        is_coeff_yl = True
+    else:
+        y_log_x = jnp.asarray(y) * log_x
+        is_coeff_yl = False
+
+    if is_coeff_yl:
+        return _compose_exp(y_log_x, _cfg), True
+    return jnp.exp(y_log_x), False
 
 
 tp_registry[lax.pow_p] = _handle_pow
-_needs_max_order.add(lax.pow_p)
 
 
 # --- max / min (non-polynomial, center evaluation) ---
 
 
-def _handle_max(x, y):
-    ref = x if is_tensor_polynomial(x) else y
-    m = ref.num_monomials
-    x_val = x.evaluate(x.flat_center) if is_tensor_polynomial(x) else jnp.asarray(x)
-    y_val = y.evaluate(y.flat_center) if is_tensor_polynomial(y) else jnp.asarray(y)
-    pred = x_val >= y_val  # (*output_shape,)
-    pred_bc = pred[..., None]  # broadcast over monomial dim
+def _handle_max(x, y, *, _is_coeff, _cfg):
+    xc, yc = _is_coeff
+    if not xc and not yc:
+        return lax.max(x, y), False
 
-    def _lift(arg):
-        if is_tensor_polynomial(arg):
-            return arg.coeffs
-        a = jnp.asarray(arg)
-        return jnp.zeros((*a.shape, m), dtype=a.dtype).at[..., 0].set(a)
+    m = _cfg.num_monomials
+    x_val = x[..., 0] if xc else jnp.asarray(x)
+    y_val = y[..., 0] if yc else jnp.asarray(y)
+    pred_bc = (x_val >= y_val)[..., None]
 
-    new_coeffs = jnp.where(pred_bc, _lift(x), _lift(y))
-    return type(ref)(
-        new_coeffs,
-        ref.multiindices,
-        ref.flat_center,
-        input_pytree=ref.input_pytree,
-        output_pytree=PyTreeShape.flat(new_coeffs.shape[:-1]),
-        leaf_order=ref.leaf_order,
-    )
+    x_c = x if xc else lift_to_coeff(x, m, _cfg.dtype)
+    y_c = y if yc else lift_to_coeff(y, m, _cfg.dtype)
+    return jnp.where(pred_bc, x_c, y_c), True
 
 
 tp_registry[lax.max_p] = _handle_max
 
 
-def _handle_min(x, y):
-    ref = x if is_tensor_polynomial(x) else y
-    m = ref.num_monomials
-    x_val = x.evaluate(x.flat_center) if is_tensor_polynomial(x) else jnp.asarray(x)
-    y_val = y.evaluate(y.flat_center) if is_tensor_polynomial(y) else jnp.asarray(y)
-    pred = x_val <= y_val  # (*output_shape,)
-    pred_bc = pred[..., None]  # broadcast over monomial dim
+def _handle_min(x, y, *, _is_coeff, _cfg):
+    xc, yc = _is_coeff
+    if not xc and not yc:
+        return lax.min(x, y), False
 
-    def _lift(arg):
-        if is_tensor_polynomial(arg):
-            return arg.coeffs
-        a = jnp.asarray(arg)
-        return jnp.zeros((*a.shape, m), dtype=a.dtype).at[..., 0].set(a)
+    m = _cfg.num_monomials
+    x_val = x[..., 0] if xc else jnp.asarray(x)
+    y_val = y[..., 0] if yc else jnp.asarray(y)
+    pred_bc = (x_val <= y_val)[..., None]
 
-    new_coeffs = jnp.where(pred_bc, _lift(x), _lift(y))
-    return type(ref)(
-        new_coeffs,
-        ref.multiindices,
-        ref.flat_center,
-        input_pytree=ref.input_pytree,
-        output_pytree=PyTreeShape.flat(new_coeffs.shape[:-1]),
-        leaf_order=ref.leaf_order,
-    )
+    x_c = x if xc else lift_to_coeff(x, m, _cfg.dtype)
+    y_c = y if yc else lift_to_coeff(y, m, _cfg.dtype)
+    return jnp.where(pred_bc, x_c, y_c), True
 
 
 tp_registry[lax.min_p] = _handle_min
@@ -976,11 +1019,11 @@ tp_registry[lax.min_p] = _handle_min
 # --- Reciprocal ---
 
 
-def _handle_reciprocal(x, *, max_order=None):
-    if not is_tensor_polynomial(x):
-        return 1.0 / x
-    one = type(x).constant(
-        jnp.ones(x._output_shape, dtype=x.dtype),
-        x.flat_center, x.input_pytree, x.leaf_order,
-    )
-    return _handle_div(one, x, max_order=max_order)
+def _handle_reciprocal(x, *, _is_coeff, _cfg):
+    if not _is_coeff[0]:
+        return 1.0 / x, False
+    return _compose_recip(x, _cfg), True
+
+
+if hasattr(lax, "reciprocal_p"):
+    tp_registry[lax.reciprocal_p] = _handle_reciprocal
