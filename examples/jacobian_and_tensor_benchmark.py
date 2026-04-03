@@ -280,5 +280,5 @@ if __name__ == "__main__":
         run_tensor_benchmark(n, p=3)
 
     print("\n--- Order 4 ---")
-    for n in [2, 5]:
+    for n in [2, 5, 10]:
         run_tensor_benchmark(n, p=4)

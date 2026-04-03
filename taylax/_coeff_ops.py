@@ -126,3 +126,88 @@ def precompute_mul_scatter(multiindices):
             scatter_valid[flat_idx] = True
 
     return scatter_indices, scatter_valid
+
+
+def precompute_sparse_mul(multiindices):
+    """Precompute sparse index triples for canonical × canonical multiplication.
+
+    Only stores valid product pairs where α_i + α_j exists in the canonical
+    set, avoiding the full m×m grid.
+
+    Parameters
+    ----------
+    multiindices : MultiIndexArray
+        The canonical multiindex set.
+
+    Returns
+    -------
+    left_idx : ndarray, shape (num_valid,)
+        Left operand indices for valid product pairs.
+    right_idx : ndarray, shape (num_valid,)
+        Right operand indices for valid product pairs.
+    target_idx : ndarray, shape (num_valid,)
+        Target canonical index for each valid product pair.
+    """
+    m = multiindices.num_monomials
+    d = multiindices.d
+    exp = multiindices.to_numpy()  # (d, m)
+
+    # Build canonical map: multiindex tuple → position
+    canonical_map = {}
+    for idx, mi in enumerate(multiindices):
+        key = tuple(int(mi[j]) for j in range(d))
+        canonical_map[key] = idx
+
+    left_list = []
+    right_list = []
+    target_list = []
+    for i in range(m):
+        for j in range(m):
+            key = tuple(int(exp[k, i] + exp[k, j]) for k in range(d))
+            if key in canonical_map:
+                left_list.append(i)
+                right_list.append(j)
+                target_list.append(canonical_map[key])
+
+    return (
+        onp.array(left_list, dtype=onp.intp),
+        onp.array(right_list, dtype=onp.intp),
+        onp.array(target_list, dtype=onp.intp),
+    )
+
+
+def sparse_mul_coeffs(x_coeffs, y_coeffs, left_idx, right_idx, target_idx, num_monomials):
+    """Multiply two polynomial coefficient arrays using sparse index triples.
+
+    Gathers only valid product pairs and scatters into canonical positions.
+    Much more efficient than the dense m×m outer product when most pairs
+    are invalid (which is typical for higher-order polynomials).
+
+    Parameters
+    ----------
+    x_coeffs : Array, shape (..., m)
+    y_coeffs : Array, shape (..., m)
+    left_idx : array-like, shape (num_valid,)
+        Left operand indices.
+    right_idx : array-like, shape (num_valid,)
+        Right operand indices.
+    target_idx : array-like, shape (num_valid,)
+        Target canonical indices.
+    num_monomials : int
+        Number of monomials in the canonical set (= m).
+
+    Returns
+    -------
+    Array, shape (..., m)
+    """
+    broadcast_shape = jnp.broadcast_shapes(x_coeffs.shape[:-1], y_coeffs.shape[:-1])
+    m = num_monomials
+    x_bc = jnp.broadcast_to(x_coeffs, (*broadcast_shape, m))
+    y_bc = jnp.broadcast_to(y_coeffs, (*broadcast_shape, m))
+
+    # Gather only valid pairs: (..., num_valid)
+    products = x_bc[..., left_idx] * y_bc[..., right_idx]
+
+    # Scatter into result
+    result = jnp.zeros((*broadcast_shape, m), dtype=x_coeffs.dtype)
+    return result.at[..., target_idx].add(products)

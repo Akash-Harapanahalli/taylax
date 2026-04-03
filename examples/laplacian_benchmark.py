@@ -299,5 +299,5 @@ if __name__ == "__main__":
     print("\n" + "#" * 78)
     print("#  PART 2: Biharmonic (order 4)")
     print("#" * 78)
-    for d in [2, 5, 10, 20]:
+    for d in [2, 5, 10, 20, 50, 100]:
         run_biharmonic_benchmark(d)

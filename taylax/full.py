@@ -15,7 +15,13 @@ from jax.tree_util import register_pytree_node_class
 from jaxtyping import Array, ArrayLike
 import numpy as onp
 
-from taylax._coeff_ops import mul_coeffs, precompute_mul_scatter, scatter_to_canonical
+from taylax._coeff_ops import (
+    mul_coeffs,
+    precompute_mul_scatter,
+    precompute_sparse_mul,
+    scatter_to_canonical,
+    sparse_mul_coeffs,
+)
 from taylax.multiindex import MultiIndex, MultiIndexArray
 from taylax.pytree_utils import (
     PyTreeShape,
@@ -35,8 +41,8 @@ from taylax.univariate import taylor_coefficients, get_univariate_rule, reciproc
 # ---------------------------------------------------------------------------
 
 
-def full_compose_coeffs(coeffs, func, K, mul_scatter_indices, mul_scatter_valid,
-                        num_monomials):
+def full_compose_coeffs(coeffs, func, K, sparse_left_idx, sparse_right_idx,
+                        sparse_target_idx, num_monomials):
     """Horner composition for full TP using raw coefficient arrays.
 
     Computes g(p(x)) where g is a scalar function and p is represented
@@ -51,10 +57,12 @@ def full_compose_coeffs(coeffs, func, K, mul_scatter_indices, mul_scatter_valid,
         Scalar univariate function (must be registered in univariate.py).
     K : int
         Maximum polynomial order.
-    mul_scatter_indices : array-like, shape (m*m,)
-        Precomputed scatter for canonical × canonical multiplication.
-    mul_scatter_valid : array-like, shape (m*m,)
-        Boolean mask for valid product terms.
+    sparse_left_idx : array-like, shape (num_valid,)
+        Left operand indices for valid product pairs.
+    sparse_right_idx : array-like, shape (num_valid,)
+        Right operand indices for valid product pairs.
+    sparse_target_idx : array-like, shape (num_valid,)
+        Target canonical indices for valid product pairs.
     num_monomials : int
         Number of monomials (= m = coeffs.shape[-1]).
 
@@ -87,9 +95,9 @@ def full_compose_coeffs(coeffs, func, K, mul_scatter_indices, mul_scatter_valid,
         carry = carry.at[0].set(g_shaped[K])
 
     def horner_step(carry_coeffs, a_k):
-        new_carry = mul_coeffs(
+        new_carry = sparse_mul_coeffs(
             carry_coeffs, z,
-            mul_scatter_indices, mul_scatter_valid, m,
+            sparse_left_idx, sparse_right_idx, sparse_target_idx, m,
         )
         new_carry = new_carry.at[..., 0].add(a_k)
         return new_carry, None
@@ -99,7 +107,7 @@ def full_compose_coeffs(coeffs, func, K, mul_scatter_indices, mul_scatter_valid,
     else:
         scan_as = g_shaped[:K][::-1]
 
-    result, _ = lax.scan(horner_step, carry, scan_as)
+    result, _ = lax.scan(horner_step, carry, scan_as, unroll=K)
     return result
 
 
@@ -122,10 +130,10 @@ class FullTensorPolynomial(TensorPolynomial):
     # ------------------------------------------------------------------
 
     def mul(self, other, max_order=None):
-        """Full outer product multiplication of two polynomials.
+        """Multiply two polynomials using sparse Cauchy product when possible.
 
-        Computes all product multiindices α + β, masks those exceeding
-        the order bounds, and canonicalizes.
+        Uses precomputed sparse index triples for canonical × canonical
+        multiplication, falling back to dense outer product for mixed cases.
         """
         if not isinstance(other, TensorPolynomial):
             return self.scalar_mul(other)
@@ -133,6 +141,33 @@ class FullTensorPolynomial(TensorPolynomial):
         if self.d != other.d:
             raise ValueError(f"Domain dimensions must match: {self.d} vs {other.d}")
 
+        leaf_order = max_leaf_order(self.leaf_order, other.leaf_order)
+
+        # Sparse path: both operands share the same canonical multiindices
+        if (self.num_monomials == other.num_monomials
+                and onp.array_equal(self.multiindices.to_numpy(),
+                                    other.multiindices.to_numpy())):
+            broadcast_shape = jnp.broadcast_shapes(
+                self._output_shape, other._output_shape,
+            )
+            sparse_left, sparse_right, sparse_target = precompute_sparse_mul(
+                self.multiindices,
+            )
+            new_coeffs = sparse_mul_coeffs(
+                jnp.broadcast_to(self.coeffs, (*broadcast_shape, self.num_monomials)),
+                jnp.broadcast_to(other.coeffs, (*broadcast_shape, self.num_monomials)),
+                sparse_left, sparse_right, sparse_target, self.num_monomials,
+            )
+            return FullTensorPolynomial(
+                new_coeffs,
+                self.multiindices,
+                self.flat_center,
+                input_pytree=self.input_pytree,
+                output_pytree=PyTreeShape.flat(broadcast_shape),
+                leaf_order=leaf_order,
+            )
+
+        # Dense fallback for mixed multiindex sets
         broadcast_shape = jnp.broadcast_shapes(self._output_shape, other._output_shape)
         d = self.d
         m1 = self.num_monomials
@@ -149,9 +184,7 @@ class FullTensorPolynomial(TensorPolynomial):
         coeff2 = y_coeffs[..., None, :]
         all_coeffs = (coeff1 * coeff2).reshape(*broadcast_shape, m1 * m2)
 
-        leaf_order = max_leaf_order(self.leaf_order, other.leaf_order)
         keep_mask = check_leaf_bounds(all_mia, self._leaf_shapes, leaf_order)
-
         kept_coeffs = jnp.where(keep_mask, all_coeffs, 0.0)
 
         result = FullTensorPolynomial(
@@ -229,15 +262,15 @@ class FullTensorPolynomial(TensorPolynomial):
         """Compute g(p(x)) using Horner's method with full multiplication.
 
         Delegates to :func:`full_compose_coeffs` for the raw coefficient
-        computation using precomputed mul scatter indices.
+        computation using precomputed sparse mul indices.
         """
         per_var_order = max_order if max_order is not None else self.max_order
         K = max(per_var_order) if isinstance(per_var_order, tuple) else per_var_order
 
-        scatter_indices, scatter_valid = precompute_mul_scatter(self.multiindices)
+        sparse_left, sparse_right, sparse_target = precompute_sparse_mul(self.multiindices)
         new_coeffs = full_compose_coeffs(
             self.coeffs, func, K,
-            scatter_indices, scatter_valid, self.num_monomials,
+            sparse_left, sparse_right, sparse_target, self.num_monomials,
         )
 
         return FullTensorPolynomial(

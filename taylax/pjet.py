@@ -34,7 +34,9 @@ from taylax._coeff_ops import (
     lift_to_coeff,
     mul_coeffs,
     precompute_mul_scatter,
+    precompute_sparse_mul,
     scatter_to_canonical,
+    sparse_mul_coeffs,
 )
 from taylax.tensor_polynomial import TensorPolynomial, tensor_polynomial_concatenate
 from taylax.multiindex import MultiIndex, MultiIndexArray
@@ -67,9 +69,13 @@ class PjetConfig:
     d: int
     max_order: int                     # K = max(leaf_order)
     dtype: "jnp.dtype"
-    # Precomputed mul scatter (canonical × canonical → canonical)
+    # Precomputed dense mul scatter (canonical × canonical → canonical)
     mul_scatter_indices: onp.ndarray   # (m*m,)
     mul_scatter_valid: onp.ndarray     # (m*m,)
+    # Precomputed sparse mul indices (only valid product pairs)
+    sparse_left_idx: onp.ndarray      # (num_valid,)
+    sparse_right_idx: onp.ndarray     # (num_valid,)
+    sparse_target_idx: onp.ndarray    # (num_valid,)
     # For unmixed fast path
     uniform_order: bool
 
@@ -90,6 +96,7 @@ def _make_config(tp: TensorPolynomial, max_order) -> PjetConfig:
     dtype = tp.dtype
 
     scatter_indices, scatter_valid = precompute_mul_scatter(multiindices)
+    sparse_left, sparse_right, sparse_target = precompute_sparse_mul(multiindices)
 
     uniform_order = len(set(leaf_order)) == 1
 
@@ -98,7 +105,9 @@ def _make_config(tp: TensorPolynomial, max_order) -> PjetConfig:
         input_pytree=input_pytree, leaf_order=leaf_order,
         leaf_shapes=leaf_shapes, num_monomials=m, d=d, max_order=K,
         dtype=dtype, mul_scatter_indices=scatter_indices,
-        mul_scatter_valid=scatter_valid, uniform_order=uniform_order,
+        mul_scatter_valid=scatter_valid,
+        sparse_left_idx=sparse_left, sparse_right_idx=sparse_right,
+        sparse_target_idx=sparse_target, uniform_order=uniform_order,
     )
 
 
@@ -681,12 +690,21 @@ def _handle_sub(x, y, *, _is_coeff, _cfg):
 tp_registry[lax.sub_p] = _handle_sub
 
 
+def _mul_coeff_coeff(x, y, cfg):
+    """Multiply two coefficient arrays, dispatching sparse paths."""
+    from taylax.unmixed import UnmixedTensorPolynomial, unmixed_mul_coeffs
+    if cfg.cls is UnmixedTensorPolynomial and cfg.uniform_order:
+        return unmixed_mul_coeffs(x, y, cfg.d, cfg.max_order)
+    return sparse_mul_coeffs(
+        x, y, cfg.sparse_left_idx, cfg.sparse_right_idx,
+        cfg.sparse_target_idx, cfg.num_monomials,
+    )
+
+
 def _handle_mul(x, y, *, _is_coeff, _cfg):
     xc, yc = _is_coeff
     if xc and yc:
-        return mul_coeffs(
-            x, y, _cfg.mul_scatter_indices, _cfg.mul_scatter_valid, _cfg.num_monomials
-        ), True
+        return _mul_coeff_coeff(x, y, _cfg), True
     elif xc:
         return x * jnp.asarray(y)[..., None], True
     elif yc:
@@ -708,9 +726,7 @@ def _handle_integer_pow(x, y: int, *, _is_coeff, _cfg):
         raise ValueError("Negative integer powers not supported for TensorPolynomial")
     result = x
     for _ in range(y - 1):
-        result = mul_coeffs(
-            result, x, _cfg.mul_scatter_indices, _cfg.mul_scatter_valid, _cfg.num_monomials
-        )
+        result = _mul_coeff_coeff(result, x, _cfg)
     return result, True
 
 
@@ -758,18 +774,23 @@ def _handle_dot_general(A, B, *, _is_coeff, _cfg, **kwargs):
         return result, True
 
     if ac and bc:
-        # Coeff × Coeff: vmap dot over monomial dims, then scatter
+        # Coeff × Coeff: gather sparse pairs, dot, scatter
         m = _cfg.num_monomials
-        vmap_m2 = jax.vmap(
-            lambda a, b: lax.dot_general(a, b, dimension_numbers=dimension_numbers),
-            (None, -1), -1,
-        )
-        vmap_m1m2 = jax.vmap(vmap_m2, (-1, None), -1)
-        result_mm = vmap_m1m2(A, B)
-        result_flat = result_mm.reshape(*result_mm.shape[:-2], m * m)
-        result = scatter_to_canonical(
-            result_flat, _cfg.mul_scatter_indices, _cfg.mul_scatter_valid, m,
-        )
+        left_idx = _cfg.sparse_left_idx
+        right_idx = _cfg.sparse_right_idx
+        target_idx = _cfg.sparse_target_idx
+
+        # Gather left and right monomial slices: (..., num_valid)
+        A_left = A[..., left_idx]    # (..., output_A_dims, num_valid)
+        B_right = B[..., right_idx]  # (..., output_B_dims, num_valid)
+
+        # For each valid pair, do dot_general on the non-monomial dims
+        dot_fn = lambda a, b: lax.dot_general(a, b, dimension_numbers=dimension_numbers)
+        vmap_dot = jax.vmap(dot_fn, (-1, -1), -1)
+        products = vmap_dot(A_left, B_right)  # (..., result_dims, num_valid)
+
+        result = jnp.zeros((*products.shape[:-1], m), dtype=A.dtype)
+        result = result.at[..., target_idx].add(products)
         return result, True
 
     return lax.dot_general_p.bind(A, B, **kwargs), False
@@ -838,7 +859,8 @@ def _register_univariate(primitive: Primitive, func: Callable) -> None:
         else:
             result = full_compose_coeffs(
                 x, func, _cfg.max_order,
-                _cfg.mul_scatter_indices, _cfg.mul_scatter_valid, _cfg.num_monomials,
+                _cfg.sparse_left_idx, _cfg.sparse_right_idx,
+                _cfg.sparse_target_idx, _cfg.num_monomials,
             )
         return result, True
 
@@ -887,7 +909,8 @@ def _compose_recip(coeffs, cfg):
     else:
         return full_compose_coeffs(
             coeffs, _reciprocal_func, cfg.max_order,
-            cfg.mul_scatter_indices, cfg.mul_scatter_valid, cfg.num_monomials,
+            cfg.sparse_left_idx, cfg.sparse_right_idx,
+            cfg.sparse_target_idx, cfg.num_monomials,
         )
 
 
@@ -899,9 +922,7 @@ def _handle_div(x, y, *, _is_coeff, _cfg):
         recip_y = 1.0 / jnp.asarray(y)
 
     if xc and yc:
-        return mul_coeffs(
-            x, recip_y, _cfg.mul_scatter_indices, _cfg.mul_scatter_valid, _cfg.num_monomials
-        ), True
+        return _mul_coeff_coeff(x, recip_y, _cfg), True
     elif xc:
         return x * jnp.asarray(recip_y)[..., None], True
     else:
@@ -925,7 +946,8 @@ def _compose_log(coeffs, cfg):
     else:
         return full_compose_coeffs(
             coeffs, jnp.log, cfg.max_order,
-            cfg.mul_scatter_indices, cfg.mul_scatter_valid, cfg.num_monomials,
+            cfg.sparse_left_idx, cfg.sparse_right_idx,
+            cfg.sparse_target_idx, cfg.num_monomials,
         )
 
 
@@ -940,7 +962,8 @@ def _compose_exp(coeffs, cfg):
     else:
         return full_compose_coeffs(
             coeffs, jnp.exp, cfg.max_order,
-            cfg.mul_scatter_indices, cfg.mul_scatter_valid, cfg.num_monomials,
+            cfg.sparse_left_idx, cfg.sparse_right_idx,
+            cfg.sparse_target_idx, cfg.num_monomials,
         )
 
 
@@ -955,9 +978,7 @@ def _handle_pow(x, y, *, _is_coeff, _cfg):
     # y * log(x)
     if yc and isinstance(log_x, jnp.ndarray) and log_x.ndim > 0 and log_x.shape[-1] == _cfg.num_monomials:
         # coeff * coeff
-        y_log_x = mul_coeffs(
-            y, log_x, _cfg.mul_scatter_indices, _cfg.mul_scatter_valid, _cfg.num_monomials
-        )
+        y_log_x = _mul_coeff_coeff(y, log_x, _cfg)
         is_coeff_yl = True
     elif yc:
         y_log_x = y * jnp.asarray(log_x)[..., None]

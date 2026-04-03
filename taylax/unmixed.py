@@ -26,7 +26,7 @@ from taylax.pytree_utils import (
     normalize_leaf_order,
 )
 from taylax.tensor_polynomial import TensorPolynomial
-from taylax.univariate import taylor_coefficients
+from taylax.univariate import get_univariate_rule
 
 
 # ---------------------------------------------------------------------------
@@ -82,60 +82,6 @@ def _is_unmixed(mi: MultiIndex) -> bool:
     return nonzero <= 1
 
 
-def _compose_1d_batch(g_coeffs, b, K):
-    """Compose g with per-variable 1D polynomials via Horner's scheme.
-
-    Given g's Taylor coefficients a_k = g^(k)(c)/k! and per-variable
-    shifted polynomial coefficients b_{i,k}, computes:
-
-        h(t) = sum_{k=0}^{K} a_k * z(t)^k   (truncated to order K)
-
-    where z(t) = b_1*t + b_2*t^2 + ... + b_K*t^K.
-
-    Uses Horner evaluation: h = a_0 + z*(a_1 + z*(...(a_{K-1} + z*a_K)...)),
-    with truncated polynomial multiplication expressed as Python-level
-    coefficient loops. Since K is a static int, all loops unroll at JAX
-    trace time, producing the same XLA graph as hand-written formulas.
-
-    Parameters
-    ----------
-    g_coeffs : Array, shape (n_flat, K+1)
-        Taylor coefficients of g at the center value.
-    b : Array, shape (n_flat, d, K)
-        Per-variable shifted polynomial coefficients (degrees 1..K).
-    K : int
-        Maximum order.
-
-    Returns
-    -------
-    Array, shape (n_flat, d, K+1)
-        Composed Taylor coefficients per variable.
-    """
-    # a[k] has shape (n_flat, 1) for broadcasting across d
-    a = [g_coeffs[:, k:k + 1] for k in range(K + 1)]
-
-    # z[k] = coefficient of t^k: z[0] = 0, z[k] = b_{k} for k >= 1
-    z = [jnp.zeros((b.shape[0], b.shape[1]), dtype=b.dtype)]
-    for k in range(K):
-        z.append(b[..., k])
-
-    # Horner: start with h = a_K, then h = z * h + a_k for k = K-1 .. 0
-    h = [jnp.broadcast_to(a[K], (b.shape[0], b.shape[1]))]
-    for n in range(1, K + 1):
-        h.append(jnp.zeros_like(h[0]))
-
-    for k in range(K - 1, -1, -1):
-        # Truncated multiply by z: (z * h)[n] = sum_{j=1}^{n} z[j] * h[n-j]
-        # (z[0] = 0 so j starts at 1)
-        h_new = [jnp.broadcast_to(a[k], h[0].shape)]
-        for n in range(1, K + 1):
-            s = z[1] * h[n - 1]
-            for j in range(2, n + 1):
-                s = s + z[j] * h[n - j]
-            h_new.append(s)
-        h = h_new
-
-    return jnp.stack(h, axis=-1)
 
 
 def _unmixed_canonical_index(flat_var, degree, leaf_shapes, leaf_order):
@@ -167,8 +113,12 @@ def _unmixed_canonical_index(flat_var, degree, leaf_shapes, leaf_order):
 def unmixed_compose_coeffs(coeffs, func, d, K, leaf_shapes, leaf_order):
     """Compose univariate function with unmixed polynomial coefficients.
 
-    Pure coefficient function — no TensorPolynomial objects created.
-    Decomposes into d independent 1D compositions via Horner's scheme.
+    Uses the O(K²) recurrence rules from univariate.py directly,
+    vmapped over the d spatial dimensions. Each variable's coefficients
+    form an independent 1D Taylor series [c, b1, ..., bK], and the
+    registered recurrence is applied to each independently.
+
+    Cost: O(d·K²) — no Horner loop, no polynomial multiplication.
 
     Parameters
     ----------
@@ -194,12 +144,14 @@ def unmixed_compose_coeffs(coeffs, func, d, K, leaf_shapes, leaf_order):
     output_shape = coeffs.shape[:-1]
     n_flat = math.prod(output_shape) if output_shape else 1
     coeffs_flat = coeffs.reshape(n_flat, m)
-    c_flat = coeffs_flat[:, 0]  # constant term
+    c_flat = coeffs_flat[:, 0]  # constant term, shape (n_flat,)
 
-    # 1. Taylor coefficients of g at center (batched natively)
-    g_coeffs = taylor_coefficients(func, c_flat, K)  # (n_flat, K+1)
+    # 1. Get the O(K²) recurrence rule
+    rule = get_univariate_rule(func)
+    if rule is None:
+        raise ValueError(f"No Taylor recurrence registered for {func}")
 
-    # 2. Extract per-variable shifted coefficients
+    # 2. Extract per-variable shifted coefficients: (n_flat, d, K)
     uniform_order = len(set(leaf_order)) == 1 and K == leaf_order[0]
     if uniform_order and m == 1 + d * K:
         var_coeffs = coeffs_flat[:, 1:].reshape(n_flat, d, K)
@@ -211,29 +163,107 @@ def unmixed_compose_coeffs(coeffs, func, d, K, leaf_shapes, leaf_order):
                 idx_map[i, k_deg - 1] = idx if idx >= 0 else 0
         var_coeffs = coeffs_flat[:, idx_map.reshape(-1)].reshape(n_flat, d, K)
 
-    # 3. Compose via Horner
-    result = _compose_1d_batch(g_coeffs, var_coeffs, K)  # (n_flat, d, K+1)
+    # 3. Build d independent 1D series: [c, b1, ..., bK]
+    #    Fold d into the batch dimension so the rule handles it natively
+    #    via its `...` indexing — no vmap overhead.
+    c_broadcast = jnp.broadcast_to(c_flat[:, None, None], (n_flat, d, 1))
+    indep_1d_series = jnp.concatenate([c_broadcast, var_coeffs], axis=-1)
+    # (n_flat, d, K+1) → (n_flat * d, K+1)
+    series_flat = indep_1d_series.reshape(n_flat * d, K + 1)
 
-    # 4. Assemble output
+    # 4. Apply rule to all n_flat*d series at once
+    composed_flat = rule(series_flat)  # (n_flat * d, K+1)
+    composed = composed_flat.reshape(n_flat, d, K + 1)
+
+    # 5. g(c) is identical across all d branches; take from the first
+    g_c = composed[:, 0, 0:1]  # (n_flat, 1)
+    per_var_out = composed[:, :, 1:]  # (n_flat, d, K)
+
+    # 6. Assemble output
     if uniform_order and m == 1 + d * K:
-        g_c = result[:, 0, 0:1]
-        per_var_out = result[:, :, 1:].reshape(n_flat, d * K)
-        out_coeffs = jnp.concatenate([g_c, per_var_out], axis=-1)
+        out_coeffs = jnp.concatenate(
+            [g_c, per_var_out.reshape(n_flat, d * K)], axis=-1
+        )
     else:
         canonical_mia = unmixed_leaf_exponents(leaf_shapes, leaf_order=tuple(leaf_order))
         num_out = canonical_mia.num_monomials
         out_coeffs = jnp.zeros((n_flat, num_out), dtype=coeffs.dtype)
-        out_coeffs = out_coeffs.at[:, 0].set(result[:, 0, 0])
+        out_coeffs = out_coeffs.at[:, 0].set(g_c[:, 0])
         out_indices = idx_map.reshape(-1)
-        values = result[:, :, 1:].reshape(n_flat, -1)
+        values = per_var_out.reshape(n_flat, -1)
         out_coeffs = out_coeffs.at[:, out_indices].set(values)
 
     if output_shape:
-        out_coeffs = out_coeffs.reshape(*output_shape, m)
+        out_coeffs = out_coeffs.reshape(*output_shape, out_coeffs.shape[-1])
     else:
         out_coeffs = out_coeffs[0]
 
     return out_coeffs
+
+
+# ---------------------------------------------------------------------------
+# Sparse unmixed multiplication — O(d*K²) instead of O(d²*K²)
+# ---------------------------------------------------------------------------
+
+
+def unmixed_mul_coeffs(x, y, d, K):
+    """Multiply two unmixed polynomial coefficient arrays sparsely.
+
+    An unmixed polynomial is p(x) = p₀ + Σᵢ pᵢ(xᵢ). The product
+    (keeping only unmixed terms) decomposes into d independent 1D
+    Cauchy products:
+
+        (p·q)₀ = p₀·q₀
+        (p·q)ᵢ(xᵢ) = p₀·qᵢ(xᵢ) + q₀·pᵢ(xᵢ) + pᵢ(xᵢ)·qᵢ(xᵢ)
+
+    where the 1D products are truncated at degree K.
+
+    Cost: O(d·K²) vs O(d²·K²) for the dense outer-product approach.
+
+    Parameters
+    ----------
+    x, y : Array, shape (..., 1 + d*K)
+        Coefficient arrays in canonical unmixed order:
+        [const, var0_deg1, ..., var0_degK, var1_deg1, ..., var{d-1}_degK]
+    d : int
+        Number of input variables.
+    K : int
+        Maximum polynomial order.
+
+    Returns
+    -------
+    Array, shape (..., 1 + d*K)
+    """
+    m = 1 + d * K
+    bc_shape = jnp.broadcast_shapes(x.shape[:-1], y.shape[:-1])
+    x = jnp.broadcast_to(x, (*bc_shape, m))
+    y = jnp.broadcast_to(y, (*bc_shape, m))
+
+    p0 = x[..., 0]
+    q0 = y[..., 0]
+
+    # Extract per-variable branches: (..., d, K)
+    p_br = x[..., 1:].reshape(*bc_shape, d, K)
+    q_br = y[..., 1:].reshape(*bc_shape, d, K)
+
+    # Cross-scalar terms: p0*q_branches + q0*p_branches
+    new_br = p0[..., None, None] * q_br + q0[..., None, None] * p_br
+
+    # 1D Cauchy products per variable, truncated at degree K.
+    # Branch index j (degree j+1): cauchy_j = Σ_{k=0}^{j-1} p_br[k] * q_br[j-1-k]
+    # Python loops unroll at JAX trace time → clean XLA graph.
+    cauchy = [jnp.zeros((*bc_shape, d), dtype=x.dtype)]  # degree 1: no self-product
+    for j in range(1, K):
+        s = p_br[..., :, 0] * q_br[..., :, j - 1]
+        for k in range(1, j):
+            s = s + p_br[..., :, k] * q_br[..., :, j - 1 - k]
+        cauchy.append(s)
+    new_br = new_br + jnp.stack(cauchy, axis=-1)
+
+    # New constant + flattened branches
+    return jnp.concatenate(
+        [(p0 * q0)[..., None], new_br.reshape(*bc_shape, d * K)], axis=-1
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -268,9 +298,8 @@ class UnmixedTensorPolynomial(TensorPolynomial):
     def mul(self, other, max_order=None):
         """Multiply two polynomials, keeping only unmixed terms.
 
-        Computes the full outer product of multiindices, then projects
-        onto the unmixed canonical set. Mixed product terms (e.g.,
-        (1,0) + (0,1) = (1,1)) are discarded.
+        Uses sparse O(d·K²) multiplication: decomposes into d independent
+        1D Cauchy products instead of a dense O(d²·K²) outer product.
         """
         if not isinstance(other, TensorPolynomial):
             return self.scalar_mul(other)
@@ -278,30 +307,42 @@ class UnmixedTensorPolynomial(TensorPolynomial):
         if self.d != other.d:
             raise ValueError(f"Domain dimensions must match: {self.d} vs {other.d}")
 
+        d = self.d
+        leaf_order = max_leaf_order(self.leaf_order, other.leaf_order)
+        K = max(leaf_order)
+
+        # Fast path: uniform-order canonical layout
+        uniform = len(set(leaf_order)) == 1
+        m = 1 + d * K
+        if uniform and self.num_monomials == m and other.num_monomials == m:
+            new_coeffs = unmixed_mul_coeffs(self.coeffs, other.coeffs, d, K)
+            return UnmixedTensorPolynomial(
+                new_coeffs,
+                self.multiindices,
+                self.flat_center,
+                input_pytree=self.input_pytree,
+                output_pytree=PyTreeShape.flat(new_coeffs.shape[:-1]),
+                leaf_order=leaf_order,
+            )
+
+        # General fallback: dense outer product + scatter
         broadcast_shape = jnp.broadcast_shapes(
             self._output_shape, other._output_shape
         )
-        d = self.d
         m1 = self.num_monomials
         m2 = other.num_monomials
 
-        # Outer product of multiindices
-        exp1 = self.multiindices.to_numpy()[:, :, None]  # (d, m1, 1)
-        exp2 = other.multiindices.to_numpy()[:, None, :]  # (d, 1, m2)
+        exp1 = self.multiindices.to_numpy()[:, :, None]
+        exp2 = other.multiindices.to_numpy()[:, None, :]
         product_exp = (exp1 + exp2).reshape(d, m1 * m2)
         product_mia = MultiIndexArray(product_exp)
 
-        # Outer product of coefficients
         x_coeffs = jnp.broadcast_to(self.coeffs, (*broadcast_shape, m1))
         y_coeffs = jnp.broadcast_to(other.coeffs, (*broadcast_shape, m2))
         all_coeffs = (x_coeffs[..., :, None] * y_coeffs[..., None, :]).reshape(
             *broadcast_shape, m1 * m2
         )
 
-        leaf_order = max_leaf_order(self.leaf_order, other.leaf_order)
-
-        # Build result with product multiindices, then canonicalize
-        # to_canonical will scatter only the unmixed terms
         result = UnmixedTensorPolynomial(
             all_coeffs,
             product_mia,
